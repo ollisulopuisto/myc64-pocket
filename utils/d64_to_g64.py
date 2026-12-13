@@ -112,32 +112,17 @@ BYTE_TO_GCR = [
 ]
 
 def gcr_encode_block(raw_bytes):
-    """Encode an array of bytes whose length is a multiple of 4 into GCR bytes.
-
-    Optimized using precomputed BYTE_TO_GCR lookup and preallocated output buffer,
-    avoiding per-iteration function calls and repeated bytearray resizing.
-    Provides ~2x faster block encoding across the 45,761 blocks in a D64 image.
-    """
+    """Encode groups of 4 source bytes as 5 GCR bytes each."""
     assert len(raw_bytes) % 4 == 0
-    n = len(raw_bytes)
-    out = bytearray((n * 5) // 4)
-    out_idx = 0
     lut = BYTE_TO_GCR
+    # Four consecutive reads from the same iterator make one 40-bit word.
+    source = iter(raw_bytes)
+    groups = zip(source, source, source, source)
+    return b"".join(
+        ((lut[a] << 30) | (lut[b] << 20) | (lut[c] << 10) | lut[d]).to_bytes(5, "big")
+        for a, b, c, d in groups
+    )
 
-    for i in range(0, n, 4):
-        g01 = lut[raw_bytes[i]]
-        g23 = lut[raw_bytes[i+1]]
-        g45 = lut[raw_bytes[i+2]]
-        g67 = lut[raw_bytes[i+3]]
-
-        out[out_idx]     = g01 >> 2
-        out[out_idx + 1] = ((g01 << 6) | (g23 >> 4)) & 0xFF
-        out[out_idx + 2] = ((g23 << 4) | (g45 >> 6)) & 0xFF
-        out[out_idx + 3] = ((g45 << 2) | (g67 >> 8)) & 0xFF
-        out[out_idx + 4] = g67 & 0xFF
-        out_idx += 5
-
-    return bytes(out)
 
 def d64_to_g64(d64_path, g64_path=None):
     if g64_path is None:
