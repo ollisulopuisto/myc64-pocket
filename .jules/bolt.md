@@ -1,3 +1,6 @@
+## 2026-12-13 - Pack Python GCR groups as 40-bit words
+**Learning:** Grouping four bytes with an iterator and packing four existing lookup results into one integer replaced five separate Python-level output byte assignments. File-to-file medians across four synthetic images per geometry were 18.937 to 11.944 ms (35 tracks) and 21.979 to 14.072 ms (40 tracks), with 24/24 faster paired runs per geometry and identical G64 files. The reference parity test also rejects swapping the middle two source bytes. This is the desktop conversion utility only; BIOS GCR is unchanged.
+
 ## 2026-11-01 - 8-bit to 10-bit GCR Lookup Table in Python d64_to_g64
 **Learning:** In GCR encoding pipelines (both BIOS C and Python utility `utils/d64_to_g64.py`), precomputing an 8-bit byte -> 10-bit GCR lookup table (256 elements) reduces memory lookups and inner loop overhead by 50%. Pre-allocating `bytearray` output buffers in `gcr_encode_block` eliminates 45,761 function calls and repeated reallocation overhead across standard 35-track disk images, improving conversion speed by ~1.82x (from ~93ms down to ~51ms).
 **Action:** Precompute combined nibble tables and preallocate output buffers in batch encoding/synthesis loops instead of fine-grained per-nibble lookups and dynamic extensions.

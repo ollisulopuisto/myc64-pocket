@@ -1,4 +1,5 @@
 import os
+import random
 import sys
 import tempfile
 import pytest
@@ -37,6 +38,17 @@ def test_gcr_encode_block_matches_encode_4bytes():
     for i in range(0, 256, 4):
         expected.extend(encode_4bytes(test_bytes[i], test_bytes[i+1], test_bytes[i+2], test_bytes[i+3]))
     assert encoded == bytes(expected)
+
+@pytest.mark.parametrize("seed", [0, 17, 1541, 65535])
+def test_gcr_packing_matches_reference_across_group_boundaries(seed):
+    rng = random.Random(seed)
+    for length in (0, 4, 8, 12, 256, 260, 512, 1024):
+        source = rng.randbytes(length)
+        expected = b"".join(encode_4bytes(*source[i:i + 4])
+                            for i in range(0, length, 4))
+        assert gcr_encode_block(source) == expected
+        assert gcr_encode_block(bytearray(source)) == expected
+
 
 def test_gcr_encode_known_markers():
     """Verify standard Commodore 1541 header ($52) and data ($55) block markers."""
