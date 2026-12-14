@@ -52,22 +52,13 @@ void bridge_ds_read(uint16_t slot_id, uint32_t offset, uint32_t length,
 
     volatile uint8_t *p = (volatile uint8_t *)0x70000000;
 
-    // Fast path: if destination pointer and chunk size are 4-byte aligned,
-    // copy 32-bit words instead of single bytes. This reduces load/store
-    // memory operations and loop counter iterations by 75% on the PicoRV32 CPU.
-    if ((((uintptr_t)dst | chunk_size) & 3) == 0) {
-      volatile const uint32_t *sp = (volatile const uint32_t *)p;
-      uint32_t *dp = (uint32_t *)dst;
-      uint32_t words = chunk_size >> 2;
-      for (uint32_t i = 0; i < words; i++) {
-        dp[i] = sp[i];
-      }
-      dst += chunk_size;
-    } else {
-      for (uint32_t idx = 0; idx < chunk_size; idx++) {
-        *dst++ = p[idx];
-      }
+    // The external-memory bridge only supports byte write strobes. Keep these
+    // stores volatile and byte-sized; aligned 32-bit stores are dropped.
+    volatile uint8_t *dst_bytes = (volatile uint8_t *)dst;
+    for (uint32_t idx = 0; idx < chunk_size; idx++) {
+      *dst_bytes++ = p[idx];
     }
+    dst += chunk_size;
 
     length -= chunk_size;
     offset += chunk_size;

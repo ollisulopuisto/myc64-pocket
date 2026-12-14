@@ -3,7 +3,7 @@
         "magic": "APF_VER_1",
         "data_slots": [
     {
-        "name": ".CRT (Cartridge)",
+        "name": ".CRT",
         "id": "0",
         "required": false,
         "deferload": true,
@@ -12,7 +12,7 @@
         "extensions": ["crt"]
     },
     {
-        "name": ".PRG (Program)",
+        "name": ".PRG",
         "id": "1",
         "required": false,
         "deferload": true,
@@ -21,7 +21,7 @@
         "extensions": ["prg"]
     },
     {
-        "name": ".D64 (Floppy Disk)",
+        "name": ".D64",
         "id": "3",
         "required": false,
         "deferload": true,
@@ -30,7 +30,7 @@
         "extensions": ["d64"]
     },
     {
-        "name": ".G64 (Raw Disk)",
+        "name": ".G64",
         "id": "2",
         "required": false,
         "deferload": true,
