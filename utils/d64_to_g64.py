@@ -124,6 +124,15 @@ def gcr_encode_block(raw_bytes):
     )
 
 
+def _sector_checksum(data):
+    """XOR the bytes of a D64 sector (at most 256 bytes)."""
+    folded = int.from_bytes(data, "little")
+    # Reduce 256 byte lanes to one. Missing bytes are high zero bits.
+    for shift in (1024, 512, 256, 128, 64, 32, 16, 8):
+        folded ^= folded >> shift
+    return folded & 0xFF
+
+
 def d64_to_g64(d64_path, g64_path=None):
     if g64_path is None:
         base, _ = os.path.splitext(d64_path)
@@ -187,9 +196,7 @@ def d64_to_g64(d64_path, g64_path=None):
 
             # 5. Data Block (260 raw bytes -> 325 GCR bytes)
             # $07, 256 data bytes, checksum, $00, $00
-            data_chk = 0
-            for b in sec_data:
-                data_chk ^= b
+            data_chk = _sector_checksum(sec_data)
             raw_data = bytearray([0x07]) + sec_data + bytes([data_chk, 0x00, 0x00])
             track_stream.extend(gcr_encode_block(raw_data))
 

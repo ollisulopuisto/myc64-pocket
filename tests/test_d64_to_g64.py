@@ -92,3 +92,19 @@ def test_full_d64_to_g64_conversion():
             assert header[:8] == b"GCR-1541"
             assert header[8] == 0  # version
             assert header[9] == 84  # half-tracks
+
+
+def test_sector_checksum_matches_bytewise_xor():
+    from functools import reduce
+    from operator import xor
+
+    from utils.d64_to_g64 import _sector_checksum
+
+    rng = random.Random(1541)
+    for n in range(257):
+        sector = rng.randbytes(n)
+        assert _sector_checksum(sector) == reduce(xor, sector, 0)
+    for i in range(256):
+        sector = bytearray(256)
+        sector[i] = 0xA7
+        assert _sector_checksum(sector) == 0xA7
