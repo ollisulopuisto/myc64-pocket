@@ -22,6 +22,8 @@ from amaranth import *
 from enum import Enum
 
 class Cia(Elaboratable):
+  TOD_PIN_CYCLES = 19705  # PHI2 cycles per edge of the 50 Hz TOD input
+
   def __init__(self):
     self.clk_1mhz_ph_en = Signal()
     self.i_cs = Signal()
@@ -74,10 +76,16 @@ class Cia(Elaboratable):
     reg_tb_lo = Signal(8)
     reg_tb_hi = Signal(8)
 
-    reg_tod_10ths = Signal(8)
-    reg_tod_sec = Signal(8)
-    reg_tod_min = Signal(8)
-    reg_tod_hr = Signal(8)
+    # Time of day, BCD: tenths, seconds, minutes, hours (bit 7: PM).
+    tod_10ths = Signal(4)
+    tod_sec = Signal(7)
+    tod_min = Signal(7)
+    tod_hr = Signal(8, reset=0x01)
+    tod = Cat(tod_10ths, tod_sec, tod_min, tod_hr)
+    tod_alarm = Signal(26)
+    tod_latch = Signal(26)
+    tod_latched = Signal()
+    tod_running = Signal()
 
     reg_sdr = Signal(8)
     reg_icr = Signal(8)
@@ -135,6 +143,9 @@ class Cia(Elaboratable):
     with m.If(self.clk_1mhz_ph_en):
       m.d.sync += cnt_previous.eq(self.i_cnt)
 
+    tod_visible = Signal(26)
+    m.d.comb += tod_visible.eq(Mux(tod_latched, tod_latch, tod))
+
     # bus writes
     with m.If(self.clk_1mhz_ph_en & self.i_cs & self.i_we):
       with m.Switch(self.i_addr):
@@ -158,6 +169,18 @@ class Cia(Elaboratable):
           m.d.sync += reg_tb_hi.eq(self.i_data)
           with m.If(~crb_start):
             m.d.sync += timer_b_cntr.eq(Cat(reg_tb_lo, self.i_data))
+        with m.Case(Reg.TOD_10THS):
+          with m.If(crb_alarm):
+            m.d.sync += tod_alarm[0:4].eq(self.i_data)
+        with m.Case(Reg.TOD_SEC):
+          with m.If(crb_alarm):
+            m.d.sync += tod_alarm[4:11].eq(self.i_data)
+        with m.Case(Reg.TOD_MIN):
+          with m.If(crb_alarm):
+            m.d.sync += tod_alarm[11:18].eq(self.i_data)
+        with m.Case(Reg.TOD_HR):
+          with m.If(crb_alarm):
+            m.d.sync += tod_alarm[18:26].eq(self.i_data & 0x9f)
         # Skip a few for now
         with m.Case(Reg.ICR):
           with m.If(self.i_data[7]): # SET
@@ -193,6 +216,17 @@ class Cia(Elaboratable):
           m.d.comb += self.o_data.eq(timer_b_cntr[0:8])
         with m.Case(Reg.TB_HI):
           m.d.comb += self.o_data.eq(timer_b_cntr[8:16])
+        # Reading the hours freezes the visible time until the tenths are read.
+        with m.Case(Reg.TOD_10THS):
+          m.d.comb += self.o_data.eq(tod_visible[0:4])
+          m.d.sync += tod_latched.eq(0)
+        with m.Case(Reg.TOD_SEC):
+          m.d.comb += self.o_data.eq(tod_visible[4:11])
+        with m.Case(Reg.TOD_MIN):
+          m.d.comb += self.o_data.eq(tod_visible[11:18])
+        with m.Case(Reg.TOD_HR):
+          m.d.comb += self.o_data.eq(tod_visible[18:26])
+          m.d.sync += [tod_latch.eq(tod_visible), tod_latched.eq(1)]
         # Skip a few for now
         with m.Case(Reg.ICR):
           m.d.comb += self.o_data.eq(Cat(icr_status, C(0, 2), irq))
@@ -248,6 +282,66 @@ class Cia(Elaboratable):
             m.d.sync += crb_start.eq(0)
         with m.Else():
           m.d.sync += timer_b_cntr.eq(timer_b_cntr - 1)
+
+    # Time of day. The TOD pin carries the 50 Hz mains of a PAL machine, derived
+    # here from PHI2 (985248 Hz); CRA bit 7 says how many edges make 1/10 s.
+    tod_prescale = Signal(range(self.TOD_PIN_CYCLES))
+    tod_edge = Signal()
+    tod_div = Signal(3)
+    tod_advance = Signal()
+    m.d.comb += [
+        tod_edge.eq(self.clk_1mhz_ph_en & (tod_prescale == self.TOD_PIN_CYCLES - 1)),
+        tod_advance.eq(tod_edge & tod_running & (tod_div >= Mux(cra_todin, 4, 5)))
+    ]
+    with m.If(self.clk_1mhz_ph_en):
+      m.d.sync += tod_prescale.eq(Mux(tod_edge, 0, tod_prescale + 1))
+    with m.If(tod_edge & tod_running):
+      m.d.sync += tod_div.eq(Mux(tod_advance, 0, tod_div + 1))
+
+    def bcd60(value):
+      ones_wrap = value[0:4] == 9
+      return Mux(ones_wrap, Cat(C(0, 4), Mux(value[4:7] == 5, 0, value[4:7] + 1)[0:3]),
+                 Cat((value[0:4] + 1)[0:4], value[4:7]))
+
+    with m.If(tod_advance):
+      m.d.sync += tod_10ths.eq(Mux(tod_10ths == 9, 0, tod_10ths + 1))
+      with m.If(tod_10ths == 9):
+        m.d.sync += tod_sec.eq(bcd60(tod_sec))
+        with m.If(tod_sec == 0x59):
+          m.d.sync += tod_min.eq(bcd60(tod_min))
+          with m.If(tod_min == 0x59):
+            with m.Switch(tod_hr[0:5]):
+              with m.Case(0x09):
+                m.d.sync += tod_hr[0:5].eq(0x10)
+              with m.Case(0x11):
+                m.d.sync += [tod_hr[0:5].eq(0x12), tod_hr[7].eq(~tod_hr[7])]
+              with m.Case(0x12):
+                m.d.sync += tod_hr[0:5].eq(0x01)
+              with m.Default():
+                m.d.sync += tod_hr[0:5].eq(tod_hr[0:5] + 1)
+
+    # Setting the time wins over counting. Writing the hours stops the clock,
+    # writing the tenths starts it.
+    with m.If(self.clk_1mhz_ph_en & self.i_cs & self.i_we & ~crb_alarm):
+      with m.Switch(self.i_addr):
+        with m.Case(Reg.TOD_10THS):
+          m.d.sync += tod_10ths.eq(self.i_data)
+          with m.If(~tod_running):
+            m.d.sync += [tod_running.eq(1), tod_prescale.eq(0), tod_div.eq(0)]
+        with m.Case(Reg.TOD_SEC):
+          m.d.sync += tod_sec.eq(self.i_data)
+        with m.Case(Reg.TOD_MIN):
+          m.d.sync += tod_min.eq(self.i_data)
+        with m.Case(Reg.TOD_HR):
+          # The 6526 inverts AM/PM when twelve is written.
+          m.d.sync += [tod_hr.eq((self.i_data & 0x9f) ^ Mux(self.i_data[0:5] == 0x12, 0x80, 0)), tod_running.eq(0)]
+
+    tod_match = Signal()
+    tod_match_last = Signal()
+    m.d.comb += tod_match.eq(tod == tod_alarm)
+    m.d.sync += tod_match_last.eq(tod_match)
+    with m.If(tod_match & ~tod_match_last):
+      m.d.sync += icr_status_alrm.eq(1)
 
     # Input-configured pins are released high, not driven by the data latch.
     # In particular, CIA2 must select VIC bank zero after reset even when MAX
