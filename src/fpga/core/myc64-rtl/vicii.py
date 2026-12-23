@@ -109,6 +109,9 @@ class VicII(Elaboratable):
     raster = Signal(9)
     raster_irq = Signal(9)
     irq = Signal(4)
+    irq_set = Signal(4)
+    irq_ack = Signal(4)
+    m.d.sync += irq.eq((irq & ~irq_ack) | irq_set)
     m.d.comb += [raster.eq(y[0:9])]
 
     rf = RegisterFile(base=0xd000)
@@ -210,8 +213,10 @@ class VicII(Elaboratable):
       with m.If(sprite_out_valid[idx] & (sprite_out_valid & ~(C(1, 8) << idx)).any()):
         m.d.sync += sprite2sprite_col[idx].eq(1)
 
-    with m.If(sprite2sprite_col.any()):
-      m.d.sync += irq[2].eq(1)
+    # Only the first collision after the latch was read raises the interrupt.
+    sprite2sprite_any = Signal()
+    m.d.sync += sprite2sprite_any.eq(sprite2sprite_col.any())
+    m.d.comb += irq_set[2].eq(sprite2sprite_col.any() & ~sprite2sprite_any)
 
     # Sprite to graphics collisions
     sprite2graph_col = Signal(8)
@@ -227,8 +232,9 @@ class VicII(Elaboratable):
       with m.If(sprite_out_valid[idx] & graph_color_is_fg):
         m.d.sync += sprite2graph_col[idx].eq(1)
 
-    with m.If(sprite2graph_col.any()):
-      m.d.sync += irq[1].eq(1)
+    sprite2graph_any = Signal()
+    m.d.sync += sprite2graph_any.eq(sprite2graph_col.any())
+    m.d.comb += irq_set[1].eq(sprite2graph_col.any() & ~sprite2graph_any)
 
     # Raster IRQ
     with m.If(self.clk_8mhz_en):
@@ -236,9 +242,15 @@ class VicII(Elaboratable):
       # after cycle 0 so that would result in the interrupt being delayed one
       # raster line.
       with m.If((cycle == 1) & (raster == raster_irq)):
-        m.d.sync += irq[0].eq(1)
+        m.d.comb += irq_set[0].eq(1)
 
-    m.d.comb += [bad_line_cond.eq((raster >= 0x30) & (raster <= 0xf7) & (y[0:3] == r_d011[0:3]))]
+    # Bad lines need the screen enabled (DEN, $d011 bit 4) at some point during
+    # line $30; with the screen off the CPU keeps every cycle of the frame.
+    den_latched = Signal()
+    den_seen = Signal()
+    m.d.comb += den_seen.eq(den_latched | ((raster == 0x30) & r_d011[4]))
+    m.d.sync += den_latched.eq(den_seen & (raster != 0))
+    m.d.comb += [bad_line_cond.eq((raster >= 0x30) & (raster <= 0xf7) & (y[0:3] == r_d011[0:3]) & den_seen)]
 
     fgcolor = Signal(12)
     fgcolor_staging = Signal(12)
@@ -335,7 +347,7 @@ class VicII(Elaboratable):
 
     with m.Elif(mode_ecm & ~mode_bmm & ~mode_mcm): # ECM text mode (ECM/BMM/MCM=1/0/0)
       with m.If(pixshift[7]):
-        m.d.comb += graph_color.eq(fgcolor[8:12])
+        m.d.comb += [graph_color.eq(fgcolor[8:12]), graph_color_is_fg.eq(1)]
       with m.Else():
         with m.Switch(fgcolor[6:8]):
           with m.Case(0b00):
@@ -452,8 +464,9 @@ class VicII(Elaboratable):
               m.d.sync += mc[sprite_idx].eq(mc[sprite_idx] - 2)
             with m.Else():
               m.d.sync += mc[sprite_idx].eq(mc[sprite_idx] + 1)
-            with m.If(mc[sprite_idx] == 3 * 21 - 1):
-              m.d.sync += [sprite_dma_on.bit_select(sprite_idx, 1).eq(0)]
+              # Not in the repeat branch: the last row is doubled as well.
+              with m.If(mc[sprite_idx] == 3 * 21 - 1):
+                m.d.sync += [sprite_dma_on.bit_select(sprite_idx, 1).eq(0)]
           with m.If(sprite_idx == 7):
             m.next = 'refresh'
           with m.Else():
@@ -479,7 +492,9 @@ class VicII(Elaboratable):
 
       with m.State('g-access'):
         m.d.comb += [vic_owns_ph1.eq(bad_line_cond)]
-        with m.If(mode_bmm):
+        with m.If(~display_not_idle_state): # Idle: $3fff ($39ff in ECM), video matrix data reads as zero.
+          m.d.comb += [self.o_addr.eq(Mux(mode_ecm, 0x39ff, 0x3fff))]
+        with m.Elif(mode_bmm):
           m.d.comb += [self.o_addr.eq(Cat(rc[0:3], vc[0:10], r_d018[3]))]
         with m.Else():
           with m.If(mode_ecm):
@@ -488,8 +503,10 @@ class VicII(Elaboratable):
             m.d.comb += [self.o_addr.eq(Cat(rc[0:3], vml[vmli][0:8], r_d018[1:4]))]
         with m.If(self.clk_1mhz_ph1_en):
           with m.If(display_not_idle_state):
-            m.d.sync += [pixshift_staging.eq(self.i_data[0:8])]
             m.d.sync += fgcolor_staging.eq(vml[vmli])
+          with m.Else():
+            m.d.sync += fgcolor_staging.eq(0)
+          m.d.sync += [pixshift_staging.eq(self.i_data[0:8])]
           m.d.sync += [vc.eq(vc + 1)]
           with m.If(vmli == 39):
             m.next = 'eol'
@@ -523,8 +540,8 @@ class VicII(Elaboratable):
       m.d.sync += [r_d011.eq(r_d011_writeSignal[0:7]), raster_irq[8].eq(r_d011_writeSignal[7])]
     with m.If(tmp_bus_wen & r_d012_writeStrobe):
       m.d.sync += [raster_irq[0:8].eq(r_d012_writeSignal)]
-    with m.If(tmp_bus_wen & r_d019_writeStrobe): # XXX: Bug: acknowledge should not have priority over the source that sets
-      m.d.sync += [irq.eq(irq ^ (irq & r_d019_writeSignal))]
+    with m.If(tmp_bus_wen & r_d019_writeStrobe): # A source that sets has priority over the acknowledge.
+      m.d.comb += [irq_ack.eq(r_d019_writeSignal)]
 
     m.d.comb += [self.o_irq.eq((irq & r_d01a).any())]
 

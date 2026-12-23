@@ -210,12 +210,16 @@ class MyC64(Elaboratable):
     bus_di = Signal(8)
     bus_do = Signal(8)
 
+    vic_phi1_data = Signal(8)
+
     m.d.comb += [self.o_bus_addr.eq(bus_addr)]
     m.d.comb += [
         u_ram_color_rp.addr.eq(bus_addr),
         u_ram_color_wp.addr.eq(bus_addr),
         u_ram_color_wp.data.eq(bus_do),
-        self.o_ram_main_data.eq(bus_do),
+        # The 6510 does not drive the bus when it writes its own port at $00/$01:
+        # the RAM below stores what the VIC-II's half cycle left there.
+        self.o_ram_main_data.eq(Mux(cpu_addr[1:16] == 0, vic_phi1_data, bus_do)),
         self.o_ram_main_we.eq(ram_cs & bus_we),
         u_ram_color_wp.en.eq(color_cs & bus_we)
     ]
@@ -341,6 +345,9 @@ class MyC64(Elaboratable):
         u_cpu.clk_1mhz_ph1_en.eq(self.i_clk_1mhz_ph1_en),
         u_cpu.clk_1mhz_ph2_en.eq(self.i_clk_1mhz_ph2_en),
         u_cpu.i_stun.eq(u_vic.o_steal_bus),
+        # Port inputs: pulled up, except the motor line. In particular the
+        # cassette sense (bit 4) is high: no key is pressed on the datasette.
+        u_cpu.i_port.eq(0b01_0111),
         # VIC-II
         u_vic.clk_8mhz_en.eq(1),
         u_vic.clk_1mhz_ph1_en.eq(self.i_clk_1mhz_ph1_en),
@@ -387,6 +394,9 @@ class MyC64(Elaboratable):
       m.d.comb += u_vic.i_data.eq(Cat(self.i_rom_char_data, u_ram_color_rp.data))
     with m.Else():
       m.d.comb += u_vic.i_data.eq(Cat(self.i_ram_main_data, u_ram_color_rp.data))
+
+    with m.If(self.i_clk_1mhz_ph1_en):
+      m.d.sync += vic_phi1_data.eq(u_vic.i_data[0:8])
 
     # Keyboard matrix and joysticks.
     m.d.comb += u_cia1.i_pa.eq(Cat(~self.i_joystick2[0:5], C(0b111, 3)))

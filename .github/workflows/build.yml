@@ -23,6 +23,11 @@ jobs:
           docker build -t c64-builder .
           docker run --rm -v ${{ github.workspace }}:/src c64-builder
 
+      - name: Behaviour of the VIC-II, the CIA timers and clock, and the CPU port
+        run: |
+          python3 -m venv /tmp/rtl && /tmp/rtl/bin/pip install -q amaranth==0.5.10
+          /tmp/rtl/bin/python -m unittest -v tests/test_c64_rtl.py
+
       - name: Upload BIOS Artifacts
         uses: actions/upload-artifact@v4
         with:
