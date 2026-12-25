@@ -40,3 +40,13 @@
 ## 2026-11-10 - Byte-Aligned Direct Stores in Softcore 1-bpp Framebuffer Rendering
 **Learning:** In 1-bpp bitmap framebuffer rendering on softcore embedded architectures (`draw_char_bitmap` in `src/bios/osd.c`), drawing character glyphs typically uses a general read-modify-write bit-shifting loop: reading the existing byte from volatile RAM/MMIO, masking with `~(0xff >> bit)`, shifting glyph pixels, and writing back. Because status bar messages, tab names, and menu labels are positioned at 8-pixel byte boundaries (`x % 8 == 0`), testing for `(x & 7) == 0` enables a fast path that directly stores glyph bytes (`osd_fb[idx] = bitmap;`). This eliminates 8 volatile memory loads per 8x8 character cell (a 50% reduction in memory transactions from 16 loads+stores down to 8 stores), eliminates all bit-shift and mask operations, and speeds up the inner character rendering loop by ~40.7% on the PicoRV32 softcore CPU.
 **Action:** When rendering text or bitmapped graphics to 1-bpp display buffers, branch on byte-aligned coordinate fast paths to perform direct byte/word stores and bypass read-modify-write memory operations.
+
+## 2026-12-25 - Preposition the four-byte GCR group's lookup codes
+
+The desktop D64 converter now stores each shifted 10-bit code at its fixed
+position in the 40-bit output group. The inner loop looks up and ORs those
+values without shifting them. Synthetic 35- and 40-track file-to-file medians
+fell from 9.613 to 8.150 ms and 10.534 to 8.853 ms. Separate CLI timings,
+including Python startup, fell from 17.588 to 16.180 ms and 17.464 to 15.836 ms.
+Each measurement used 24 paired conversions (CPython 3.10.12 on Linux x86-64)
+and byte-identical G64 output. No change to BIOS or FPGA code.
