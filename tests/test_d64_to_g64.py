@@ -108,3 +108,21 @@ def test_sector_checksum_matches_bytewise_xor():
         sector = bytearray(256)
         sector[i] = 0xA7
         assert _sector_checksum(sector) == 0xA7
+
+
+def test_gcr_group_positions_do_not_shift_lookups_at_runtime(monkeypatch):
+    import utils.d64_to_g64 as codec
+
+    class CountedCode(int):
+        shifts = 0
+
+        def __lshift__(self, bits):
+            CountedCode.shifts += 1
+            return super().__lshift__(bits)
+
+    monkeypatch.setattr(codec, "BYTE_TO_GCR", list(map(CountedCode, BYTE_TO_GCR)))
+    source = bytes(range(256))
+    assert gcr_encode_block(source) == b"".join(
+        encode_4bytes(*source[i:i + 4]) for i in range(0, len(source), 4)
+    )
+    assert CountedCode.shifts == 0
