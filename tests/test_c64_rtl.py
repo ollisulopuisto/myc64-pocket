@@ -122,6 +122,33 @@ class VicTests(unittest.TestCase):
   def test_no_bad_lines_when_the_screen_is_off(self):
     self.assertEqual(self.stolen(False), 0)
 
+  def test_blanking_and_restoring_the_display_uses_the_frame_latch(self):
+    b = vic()  # No sprite DMA: count only CPU stalls due to bad lines.
+
+    async def stolen(ctx, line):
+      await b.to_line(ctx, line)
+      count = 0
+      for _ in range(LINE):
+        count += ctx.get(b.dut.o_steal_bus)
+        await b.step(ctx)
+      return count
+
+    async def tb(ctx):
+      await b.poke(ctx, 0xd011, 0x1b)  # DEN on, YSCROLL 3.
+      enabled = await stolen(ctx, 0x33)
+      await b.poke(ctx, 0xd011, 0x0b)  # Too late to stop bad lines in this frame.
+      already_latched = await stolen(ctx, 0x3b)
+      blanked = await stolen(ctx, 0x33)  # Next frame, after line $30.
+      await b.poke(ctx, 0xd011, 0x1b)  # Too late to start them in this frame.
+      still_blanked = await stolen(ctx, 0x3b)
+      restored = await stolen(ctx, 0x33)
+      b.result = (enabled, already_latched, blanked, still_blanked, restored)
+
+    run(b.top, tb)
+    enabled, _, _, _, _ = b.result
+    self.assertGreater(enabled, 300)
+    self.assertEqual(b.result, (enabled, enabled, 0, 0, enabled))
+
   def sprite_lines(self, expand):
     # Pointer block 0x3f8.. -> 1, sprite data all ones.
     b = vic(lambda a: 1 if (a & 0x3f8) == 0x3f8 else 0xff)
