@@ -333,7 +333,16 @@ void d64_irq() {
   d64_motor_on = (status >> 8) & 1;
 
   if (req_track_no != d64_track_no) {
-    synthesize_d64_track(req_track_no);
+    // D64 images store only whole tracks (phys_track = (track_id >> 1) + 1, clamped
+    // to d64_max_tracks). Skip redundant bridge reads and GCR re-synthesis when the
+    // 1541 head steps across a half-track or past the end of the image.
+    uint8_t req_phys = (req_track_no >> 1) + 1;
+    uint8_t prev_phys = (d64_track_no >> 1) + 1;
+    if (req_phys > d64_max_tracks) req_phys = d64_max_tracks;
+    if (prev_phys > d64_max_tracks) prev_phys = d64_max_tracks;
+    if (d64_track_no == 0xff || req_phys != prev_phys) {
+      synthesize_d64_track(req_track_no);
+    }
     d64_track_no = req_track_no;
   }
 
