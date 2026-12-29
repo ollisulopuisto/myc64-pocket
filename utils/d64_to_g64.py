@@ -111,23 +111,47 @@ BYTE_TO_GCR = [
     for b in range(256)
 ]
 
-# Put each byte's code in its lane of the 40-bit group once.
+# Put each byte's code in its lane of the 40-bit group (used for tiny blocks).
 _GCR_HIGH = tuple(code << 30 for code in BYTE_TO_GCR)
 _GCR_MID_HIGH = tuple(code << 20 for code in BYTE_TO_GCR)
 _GCR_MID_LOW = tuple(code << 10 for code in BYTE_TO_GCR)
 
+# Precompute 256-byte translation tables for each byte's contribution to the
+# 5 output bytes of a 4-byte -> 5-byte GCR group (enables C-speed lane coding).
+_GCR_T0 = bytes(code >> 2 for code in BYTE_TO_GCR)
+_GCR_T1A = bytes((code & 0x03) << 6 for code in BYTE_TO_GCR)
+_GCR_T1B = bytes(code >> 4 for code in BYTE_TO_GCR)
+_GCR_T2A = bytes((code & 0x0F) << 4 for code in BYTE_TO_GCR)
+_GCR_T2B = bytes(code >> 6 for code in BYTE_TO_GCR)
+_GCR_T3A = bytes((code & 0x3F) << 2 for code in BYTE_TO_GCR)
+_GCR_T3B = bytes(code >> 8 for code in BYTE_TO_GCR)
+_GCR_T4 = bytes(code & 0xFF for code in BYTE_TO_GCR)
+
 
 def gcr_encode_block(raw_bytes):
     """Encode groups of 4 source bytes as 5 GCR bytes each."""
-    assert len(raw_bytes) % 4 == 0
-    high, mid_high, mid_low, low = _GCR_HIGH, _GCR_MID_HIGH, _GCR_MID_LOW, BYTE_TO_GCR
-    # Four consecutive reads from the same iterator make one 40-bit word.
-    source = iter(raw_bytes)
-    groups = zip(source, source, source, source)
-    return b"".join(
-        (high[a] | mid_high[b] | mid_low[c] | low[d]).to_bytes(5, "big")
-        for a, b, c, d in groups
-    )
+    n = len(raw_bytes)
+    assert n % 4 == 0
+    if not n:
+        return b""
+    if n <= 16:
+        high, mid_high, mid_low, low = _GCR_HIGH, _GCR_MID_HIGH, _GCR_MID_LOW, BYTE_TO_GCR
+        src = iter(raw_bytes)
+        return b"".join([
+            (high[a] | mid_high[b] | mid_low[c] | low[d]).to_bytes(5, "big")
+            for a, b, c, d in zip(src, src, src, src)
+        ])
+    n4 = n >> 2
+    s0, s1, s2, s3 = raw_bytes[0::4], raw_bytes[1::4], raw_bytes[2::4], raw_bytes[3::4]
+    ifb = int.from_bytes
+    out = bytearray(n4 * 5)
+    # All translates, lane ORs, and strided interleaves execute in C with no Python loop.
+    out[0::5] = s0.translate(_GCR_T0)
+    out[1::5] = (ifb(s0.translate(_GCR_T1A), "little") | ifb(s1.translate(_GCR_T1B), "little")).to_bytes(n4, "little")
+    out[2::5] = (ifb(s1.translate(_GCR_T2A), "little") | ifb(s2.translate(_GCR_T2B), "little")).to_bytes(n4, "little")
+    out[3::5] = (ifb(s2.translate(_GCR_T3A), "little") | ifb(s3.translate(_GCR_T3B), "little")).to_bytes(n4, "little")
+    out[4::5] = s3.translate(_GCR_T4)
+    return bytes(out)
 
 
 def _sector_checksum(data):
@@ -203,7 +227,7 @@ def d64_to_g64(d64_path, g64_path=None):
             # 5. Data Block (260 raw bytes -> 325 GCR bytes)
             # $07, 256 data bytes, checksum, $00, $00
             data_chk = _sector_checksum(sec_data)
-            raw_data = bytearray([0x07]) + sec_data + bytes([data_chk, 0x00, 0x00])
+            raw_data = b"\x07" + sec_data + bytes((data_chk, 0, 0))
             track_stream.extend(gcr_encode_block(raw_data))
 
             # 6. Inter-sector Gap
