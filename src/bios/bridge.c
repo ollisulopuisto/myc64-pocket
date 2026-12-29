@@ -54,9 +54,22 @@ void bridge_ds_read(uint16_t slot_id, uint32_t offset, uint32_t length,
 
     // The external-memory bridge only supports byte write strobes. Keep these
     // stores volatile and byte-sized; aligned 32-bit stores are dropped.
+    // DPRAM at 0x70000000 is always word-aligned, so reading it a 32-bit word
+    // at a time cuts volatile bus reads by 75% for any dst alignment.
+    volatile const uint32_t *sp = (volatile const uint32_t *)p;
     volatile uint8_t *dst_bytes = (volatile uint8_t *)dst;
-    for (uint32_t idx = 0; idx < chunk_size; idx++) {
-      *dst_bytes++ = p[idx];
+    uint32_t words = chunk_size >> 2;
+    for (uint32_t idx = 0; idx < words; idx++) {
+      uint32_t w = sp[idx];
+      dst_bytes[0] = (uint8_t)w;
+      dst_bytes[1] = (uint8_t)(w >> 8);
+      dst_bytes[2] = (uint8_t)(w >> 16);
+      dst_bytes[3] = (uint8_t)(w >> 24);
+      dst_bytes += 4;
+    }
+    volatile uint8_t *tail = (volatile uint8_t *)(sp + words);
+    for (uint32_t idx = 0; idx < (chunk_size & 3); idx++) {
+      *dst_bytes++ = tail[idx];
     }
     dst += chunk_size;
 
