@@ -12,9 +12,10 @@
 
 static uint8_t mock_track_ram[8192];
 static uint32_t mock_track_len = 0;
+static uint32_t mock_status = 0;
 #define C1541_TRACK_RAM mock_track_ram
 #define C1541_TRACK_LEN (&mock_track_len)
-#define C1541_STATUS ((volatile uint32_t *)&mock_track_len)
+#define C1541_STATUS ((volatile uint32_t *)&mock_status)
 
 #define MOCK_D64_SIZE 196608
 static uint8_t mock_d64_file[MOCK_D64_SIZE];
@@ -287,6 +288,65 @@ int main() {
     }
 
     printf("All 35 physical tracks verified byte-for-byte identical against production BIOS code!\n");
+
+    // Verify d64_irq() skips re-synthesizing when stepping across half-tracks or past d64_max_tracks
+    d64_loaded = 1;
+    d64_max_tracks = 35;
+    d64_track_no = 0xff;
+    updated_slots = 0;
+    osd_mode = OSD_OFF;
+    osd_dirty = 0;
+
+    // Initial seek to track 1.0 (half-track 0): must synthesize (6 tx for 21 sectors)
+    mock_status = 0;
+    bridge_tx_count = 0;
+    d64_irq();
+    assert(bridge_tx_count == 6);
+    assert(d64_track_no == 0);
+
+    // Step to half-track 1.5 (track_id 1): same physical track 1 -> 0 bridge tx!
+    mock_status = 1;
+    bridge_tx_count = 0;
+    d64_irq();
+    assert(bridge_tx_count == 0);
+    assert(d64_track_no == 1);
+
+    // Step to track 2.0 (track_id 2): new physical track 2 -> 6 bridge tx
+    mock_status = 2;
+    bridge_tx_count = 0;
+    d64_irq();
+    assert(bridge_tx_count == 6);
+    assert(d64_track_no == 2);
+
+    // Step to track 35.0 (track_id 68): synthesize (5 tx for 17 sectors)
+    mock_status = 68;
+    bridge_tx_count = 0;
+    d64_irq();
+    assert(bridge_tx_count == 5);
+
+    // Step past max track to 36.0 (track_id 70) and 37.0 (track_id 72): clamped to 35 -> 0 tx!
+    mock_status = 70;
+    bridge_tx_count = 0;
+    d64_irq();
+    assert(bridge_tx_count == 0);
+    mock_status = 72;
+    bridge_tx_count = 0;
+    d64_irq();
+    assert(bridge_tx_count == 0);
+
+    // Measure full directory seek (track 1.0 -> 18.0 stepping by half-tracks)
+    d64_track_no = 0xff;
+    bridge_tx_count = 0;
+    for (uint32_t ht = 0; ht <= 34; ht++) {
+        mock_status = ht;
+        d64_irq();
+    }
+    assert(bridge_tx_count == 17 * 6 + 5);
+    printf("Seek 1.0 -> 18.0 across 35 half-tracks: %u bridge tx (vs %u without skip, %.1f%% reduction)\n",
+           bridge_tx_count, 34 * 6 + 5,
+           100.0 * (double)((34 * 6 + 5) - bridge_tx_count) / (double)(34 * 6 + 5));
+
+    printf("Half-track and max-track clamping skip verified (0 redundant bridge tx)!\n");
     printf("All D64 GCR & track synthesis tests passed successfully!\n");
     return 0;
 }
