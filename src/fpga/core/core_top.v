@@ -319,6 +319,12 @@ module core_top (
       32'hF80020xx: begin
         bridge_rd_data <= dataslot_table_rd_data;
       end
+      32'hBxxxxxxx: begin
+        bridge_rd_data <= ss_bridge_rd_q;
+      end
+      32'hA00000xx: begin
+        bridge_rd_data <= ia_rd_q;
+      end
       default: begin
         bridge_rd_data <= cmd_bridge_rd_data;
       end
@@ -368,7 +374,15 @@ module core_top (
       .i_cpu_addr (cpu_mem_addr),
       .i_cpu_wdata(cpu_mem_wdata),
       .i_cpu_wstrb(cpu_mem_wstrb),
-      .o_cpu_rdata(bridge_rdata)
+      .o_cpu_rdata(bridge_rdata),
+
+      .ss_req_tgl (ss_req_tgl),
+      .ss_req_op  (ss_req_op),
+      .ss_ack_tgl (ss_ack_tgl),
+      .ss_save_res(ss_save_res),
+      .ss_load_res(ss_load_res),
+      .ss_addr    (32'hB000_0000),
+      .ss_size    (SS_SIZE)
   );
 
   //
@@ -403,9 +417,22 @@ module core_top (
   end
 
   reg [2:0] tk;
-  wire sys_ce = (ref32[1:0] == 2'b11) && (tk == ref32[4:2]);
+  wire sys_ce;  // driven by the warp block near the end of the module
+  reg ss_pause;  // savestate: system stopped while the Pocket reads/writes it
+  wire ss_req_tgl, ss_req_op;
+  reg ss_ack_tgl;
+  reg [1:0] ss_save_res, ss_load_res;
+  reg [7:0] ss_load_cnt;  // completed loads, read by the BIOS (0x3000_0114)
+  wire [31:0] ss_bridge_rd_data;
+  reg [31:0] ss_bridge_rd_q;
+  reg ss_glue_load;     // savestate load: restore tk, ph_synced_rst, VIC raster shadow
+  wire ss_rst_load;     // savestate load: chip reset off before shifting (reset beats the chain)
+  reg [31:0] ss_glue;   // {tk, ph_synced_rst, scyc, sy, sx}
+  localparam [31:0] SS_SIZE = 32'h0002_0000;
+  reg warp_active;
   always @(posedge clk_32mhz) begin
     if (rst) tk <= 0;
+    else if (ss_glue_load) tk <= ss_glue[27:25];
     else if (sys_ce) tk <= tk + 1'b1;
   end
   wire sys_ph1_en = sys_ce && (tk == 3'b000);
@@ -416,6 +443,7 @@ module core_top (
   reg ph_synced_rst;
   always @(posedge clk_32mhz) begin
     if (rst) ph_synced_rst <= 1;
+    else if (ss_glue_load || ss_rst_load) ph_synced_rst <= ss_glue[24];
     else if (sys_ph2_en) ph_synced_rst <= ~c64_ctrl[0];
   end
 
@@ -455,8 +483,16 @@ module core_top (
   reg        audgen_lrck;
   reg        audgen_dac;
   reg [31:0] audgen_shift;
-  wire [15:0] sid_audio_l_16 = sid_audio_l[17:2];
-  wire [15:0] sid_audio_r_16 = sid_dual_s ? sid_audio_r[17:2] : sid_audio_l[17:2];
+  wire audio_mute;  // warp mode: muted while not in real time
+  wire signed [15:0] sid_l = audio_mute ? 16'h0 : sid_audio_l[17:2];
+  wire signed [15:0] sid_r = audio_mute ? 16'h0 : (sid_dual_s ? sid_audio_r[17:2] : sid_audio_l[17:2]);
+
+  // 1541 drive sounds on both channels, also during warp (u_drive_sound)
+  wire signed [15:0] drive_snd;
+  wire signed [16:0] mix_l = sid_l + drive_snd;
+  wire signed [16:0] mix_r = sid_r + drive_snd;
+  wire [15:0] sid_audio_l_16 = (mix_l[16] != mix_l[15]) ? {mix_l[16], {15{~mix_l[16]}}} : mix_l[15:0];
+  wire [15:0] sid_audio_r_16 = (mix_r[16] != mix_r[15]) ? {mix_r[16], {15{~mix_r[16]}}} : mix_r[15:0];
   always @(negedge audgen_sclk) begin
     audgen_dac <= audgen_shift[31];
     audgen_shift <= {audgen_shift[30:0], 1'b0};
@@ -530,15 +566,25 @@ module core_top (
 
   // VIC-II output (clk_32mhz, changes only on sys_ce) registered into the
   // 8 MHz video domain; one uniform stage for sync, enable and colour.
+  wire c64_cart_active;
+  wire [3:0] c64_color_rdata, c64_color_wdata;
+  wire c64_color_we;
+  wire ss_c64_shift, ss_1541_shift, ss_capture, ss_cpu_load;
+  wire [31:0] ss_c64_si, ss_c64_so, ss_1541_si, ss_1541_so, ss_c64_hash, ss_1541_hash;
+  wire [15:0] ss_c64_words, ss_1541_words;
   wire [23:0] c64_vid_rgb;
   wire c64_vid_hs, c64_vid_vs, c64_vid_de;
+  // While warp mode runs the system faster than real time (vid_locked = 0),
+  // sync comes from the free-running reference raster and the picture is black.
+  wire vid_locked;
+  wire gen_hs, gen_vs, gen_de;
   reg [23:0] c64_color_rgb;
   reg video_hs_r, video_vs_r, video_de_r;
   always @(posedge clk_8mhz) begin
-    c64_color_rgb <= c64_vid_rgb;
-    video_hs_r <= c64_vid_hs;
-    video_vs_r <= c64_vid_vs;
-    video_de_r <= c64_vid_de;
+    c64_color_rgb <= vid_locked ? c64_vid_rgb : 24'h000000;
+    video_hs_r <= vid_locked ? c64_vid_hs : gen_hs;
+    video_vs_r <= vid_locked ? c64_vid_vs : gen_vs;
+    video_de_r <= vid_locked ? c64_vid_de : gen_de;
   end
   assign video_hs = video_hs_r;
   assign video_vs = video_vs_r;
@@ -554,25 +600,31 @@ module core_top (
 
   reg [6:0] joystick1;
 
-  // cont1_key_s bits: 0: Up, 1: Down, 2: Left, 3: Right, 4: Face A, 5: Face B (Jump), 6: Face X, 7: Face Y (Fire), 8: Trig L, 9: Trig R
+  // cont1_key_s bits: 0: Up, 1: Down, 2: Left, 3: Right, 4: Face A (right), 5: Face B (bottom),
+  // 6: Face X (top), 7: Face Y (left), 8: Trig L, 9: Trig R
+  // Face buttons alone never type keys (keys need L or R held, see the BIOS),
+  // so they can be mashed freely. Fire is A, X and Y; B jumps (joystick up).
   // control_mode:
-  //   2'b00: Standard (D-pad Up | Face B)
-  //   2'b01: Platformer (Face B only, D-pad Up disabled)
-  //   2'b10: Driving (Trig R = Up/Gas, Trig L = Down/Brake, D-pad Up/Down disabled)
+  //   2'b00: Standard (Up = D-pad Up | B)
+  //   2'b01: Platformer (Up = B only, D-pad Up disabled)
+  //   2'b10: Driving (Up = Trig R, Down = Trig L, D-pad Up/Down disabled, B fires too)
   wire joy1_up = (control_mode == 2'b10) ? cont1_key_s[9] :
                  (control_mode == 2'b01) ? cont1_key_s[5] :
                  (cont1_key_s[0] | cont1_key_s[5]);
 
   wire joy1_down = (control_mode == 2'b10) ? cont1_key_s[8] : cont1_key_s[1];
+  wire joy1_fire = cont1_key_s[4] | cont1_key_s[6] | cont1_key_s[7] |
+                   ((control_mode == 2'b10) & cont1_key_s[5]);
+  wire joy2_fire = cont2_key_s[4] | cont2_key_s[6] | cont2_key_s[7];
 
   always @* begin
     case (c64_ctrl[2:1])
       2'b01: begin
         // bit 0: Up, bit 1: Down, bit 2: Left, bit 3: Right, bit 4: Fire 1, bits 5-6: POT
-        joystick1 = {2'b00, cont1_key_s[7], cont1_key_s[3:2], joy1_down, joy1_up};
+        joystick1 = {2'b00, joy1_fire, cont1_key_s[3:2], joy1_down, joy1_up};
       end
       2'b10: begin
-        joystick1 = {2'b00, cont2_key_s[7], cont2_key_s[3:1], cont2_key_s[0] | cont2_key_s[5]};
+        joystick1 = {2'b00, joy2_fire, cont2_key_s[3:1], cont2_key_s[0] | cont2_key_s[5]};
       end
       default: begin
         joystick1 = 0;
@@ -585,10 +637,10 @@ module core_top (
   always @* begin
     case (c64_ctrl[4:3])
       2'b01: begin
-        joystick2 = {2'b00, cont1_key_s[7], cont1_key_s[3:2], joy1_down, joy1_up};
+        joystick2 = {2'b00, joy1_fire, cont1_key_s[3:2], joy1_down, joy1_up};
       end
       2'b10: begin
-        joystick2 = {2'b00, cont2_key_s[7], cont2_key_s[3:1], cont2_key_s[0] | cont2_key_s[5]};
+        joystick2 = {2'b00, joy2_fire, cont2_key_s[3:1], cont2_key_s[0] | cont2_key_s[5]};
       end
       default: begin
         joystick2 = 0;
@@ -646,11 +698,24 @@ module core_top (
       .o_iec_data_out(iec_c64_data_out),
       .i_iec_clock_in(iec_clock),
       .o_iec_clock_out(iec_c64_clock_out),
-      .i_cart_type(c64_ctrl[6:5]),
+      .i_cart_type(c64_ctrl[7:5]),
+      .i_freeze(cart_freeze),
+      .o_cart_active(c64_cart_active),
+      .i_color_data(c64_color_rdata),
+      .o_color_data(c64_color_wdata),
+      .o_color_we(c64_color_we),
+      .i_ss_shift(ss_c64_shift),
+      .i_ss_si(ss_c64_si),
+      .o_ss_so(ss_c64_so),
+      .i_ss_capture(ss_capture),
+      .i_ss_cpu_load(ss_cpu_load),
+      .o_ss_words(ss_c64_words),
+      .o_ss_hash(ss_c64_hash),
       .o_cart_addr(c64_cart_addr),
       .o_cart_we(c64_cart_we),
       .i_cart_data(c64_cart_idata),
       .o_cart_data(c64_cart_odata),
+      .o_cart_ram(c64_cart_ram),
       // Debug signals
       .o_debug_6510_valid(debug_c64_cpu_valid),
       .o_debug_6510_sync(debug_c64_cpu_sync),
@@ -663,6 +728,21 @@ module core_top (
   // reSIDfp SystemVerilog Dual-SID (MOS 6581 / MOS 8580 selectable)
   //
   wire [1:0] sid_chip_cs = { (sid_dual_s & c64_sid2_cs), c64_sid_cs };
+
+  // Savestate: SID register shadow (both chips; the SID has no readback)
+  reg [7:0] ss_sid_regs [0:63];
+  reg ss_sid_inject;
+  reg [5:0] ss_sid_idx;
+  reg [7:0] ss_sid_inject_data;
+  // A load writes the shadow too, or a save made after a load would keep the
+  // registers from before it (e.g. a volume set once at game start: no sound)
+  always @(posedge clk_32mhz) begin
+    if (ss_sid_inject) ss_sid_regs[ss_sid_idx] <= ss_sid_inject_data;
+    else begin
+      if (c64_sid_we && sid_chip_cs[0]) ss_sid_regs[{1'b0, c64_sid_addr}] <= c64_sid_data;
+      if (c64_sid_we && sid_chip_cs[1]) ss_sid_regs[{1'b1, c64_sid_addr}] <= c64_sid_data;
+    end
+  end
   wire [1:0] sid_chip_mode = { sid_model_s, sid_model_s };
 
   // Generate a 1MHz clock enable in the 32MHz domain.
@@ -679,10 +759,10 @@ module core_top (
       .reset      (ph_synced_rst),
       .clk        (clk_32mhz),
       .ce_1m      (sid_ce_1m),
-      .cs         (sid_chip_cs),
-      .we         (c64_sid_we),
-      .addr       (c64_sid_addr),
-      .data_in    (c64_sid_data),
+      .cs         (ss_sid_inject ? {ss_sid_idx[5], ~ss_sid_idx[5]} : sid_chip_cs),
+      .we         (ss_sid_inject | c64_sid_we),
+      .addr       (ss_sid_inject ? ss_sid_idx[4:0] : c64_sid_addr),
+      .data_in    (ss_sid_inject ? ss_sid_inject_data : c64_sid_data),
       .data_out   (sid_data_out),
       .fc_offset_l(13'd0),
       .pot_x_l    (8'hff),
@@ -714,6 +794,7 @@ module core_top (
   wire [6:0] c1541_track_no;
   wire c1541_led_on;
   wire c1541_motor_on;
+  wire [1:0] c1541_head_phase;
 
   my1541_top u_my1541 (
       .rst(ph_synced_rst),
@@ -732,6 +813,7 @@ module core_top (
       .o_track_no(c1541_track_no),
       .o_led_on(c1541_led_on),
       .o_motor_on(c1541_motor_on),
+      .o_head_phase(c1541_head_phase),
       .i_iec_atn_in(iec_atn),
       .i_iec_data_in(iec_data),
       .o_iec_data_out(iec_1541_data_out),
@@ -742,7 +824,14 @@ module core_top (
       .o_debug_6502_sync(debug_c1541_cpu_sync),
       .o_debug_6502_addr(debug_c1541_cpu_addr),
       .o_debug_6502_data(debug_c1541_cpu_data),
-      .o_debug_6502_regs(debug_c1541_cpu_regs)
+      .o_debug_6502_regs(debug_c1541_cpu_regs),
+      .i_ss_shift(ss_1541_shift),
+      .i_ss_si(ss_1541_si),
+      .o_ss_so(ss_1541_so),
+      .i_ss_capture(ss_capture),
+      .i_ss_cpu_load(ss_cpu_load),
+      .o_ss_words(ss_1541_words),
+      .o_ss_hash(ss_1541_hash)
   );
 
   wire [15:0] c64_bus_addr;
@@ -765,26 +854,67 @@ module core_top (
     end
 
     if (!ext_ram_we) ext_ram_done <= 0;
-    else if (ext_ram_we_r && sys_ph1_en) ext_ram_done <= 1;
+    else if ((ext_ram_we_r && sys_ph1_en) || ss_pause) ext_ram_done <= 1;
   end
 
+
+  // Power-on clear: the BIOS starts it (0x3000_011C) with the C64 and 1541
+  // held in reset before a new program runs, so nothing of the previous one
+  // survives. 16K clk_32mhz cycles write every word of main RAM (power-on
+  // pattern: 64 bytes $00, 64 bytes $FF), colour, 1541 and cartridge RAM.
+  reg wipe_tgl = 0;  // flipped by the BIOS write, see below
+  reg wipe_seen = 0;
+  reg wipe_on = 0;
+  reg [13:0] wipe_cnt;
+  always @(posedge clk_32mhz) begin
+    if (wipe_tgl != wipe_seen) begin
+      wipe_seen <= wipe_tgl;
+      wipe_on <= 1;
+      wipe_cnt <= 0;
+    end else if (wipe_on) begin
+      wipe_cnt <= wipe_cnt + 1'd1;
+      if (&wipe_cnt) wipe_on <= 0;
+    end
+  end
+  wire wipe_busy = wipe_on | (wipe_tgl != wipe_seen);
 
   //
   // Memories for MyC64
   //
-  spram #(
-      .aw(16),
-      .dw(8)
-  ) u_c64_main_ram (
-      .clk (clk_32mhz),
-      .rst (rst),
-      .ce  (1'b1),
-      .oe  (1'b1),
-      .addr(ext_ram_we_r ? ext_addr : c64_bus_addr),
-      .do  (c64_ram_rdata),
-      .di  (ext_ram_we_r ? ext_data : c64_ram_wdata),
-      .we  (ext_ram_we_r | c64_ram_we)
-  );
+  // C64 main RAM as four byte lanes: port A is the C64 (and BIOS) at
+  // clk_32mhz, port B the savestate window on the bridge (0xB001_0000).
+  // While paused the C64's held bus must not keep writing over a load.
+  wire [15:0] c64_ram_addr = ext_ram_we_r ? ext_addr[15:0] : c64_bus_addr;
+  wire [7:0] c64_ram_din = ext_ram_we_r ? ext_data : c64_ram_wdata;
+  wire c64_ram_wr = ext_ram_we_r | (c64_ram_we & ~ss_pause);
+  reg [1:0] c64_ram_lane_q;
+  always @(posedge clk_32mhz) c64_ram_lane_q <= c64_ram_addr[1:0];
+  wire [31:0] c64_ram_a_dout;
+  wire [31:0] c64_ram_b_dout;
+  wire ss_ram_bridge_wr = bridge_wr && (bridge_addr[31:16] == 16'hB001);
+  genvar ri;
+  generate
+    for (ri = 0; ri < 4; ri = ri + 1) begin : c64_ram_lane
+      bram_block_dp #(
+          .DATA(8),
+          .ADDR(14)
+      ) u_lane (
+          .a_clk (clk_32mhz),
+          .a_wr  (wipe_on | (c64_ram_wr && (c64_ram_addr[1:0] == ri))),
+          .a_addr(wipe_on ? wipe_cnt : c64_ram_addr[15:2]),
+          .a_din (wipe_on ? {8{wipe_cnt[4]}} : c64_ram_din),
+          .a_dout(c64_ram_a_dout[ri*8+7:ri*8]),
+
+          // Bridge word = 4 consecutive bytes, first byte in bits 31:24
+          .b_clk (clk_74a),
+          .b_wr  (ss_ram_bridge_wr),
+          .b_addr(bridge_addr[15:2]),
+          .b_din (bridge_wr_data[31-ri*8:24-ri*8]),
+          .b_dout(c64_ram_b_dout[31-ri*8:24-ri*8])
+      );
+    end
+  endgenerate
+  assign c64_ram_rdata = c64_ram_a_dout[c64_ram_lane_q*8+:8];
 
   wire [7:0] c64_rom_char_data;
   spram #(
@@ -835,6 +965,41 @@ module core_top (
   wire [7:0] c64_cart_idata;
   wire [7:0] c64_cart_odata;
   wire c64_cart_we;
+  wire c64_cart_ram;  // c64_cart_addr[14:0] is cartridge RAM, not ROM
+
+  // Cartridge RAM (Action Replay 8 KB, Retro Replay 32 KB, EasyFlash 256 B)
+  // as byte lanes like main RAM: port B is the savestate window at
+  // 0xB000_8000, so the RAM survives sleep (PSRAM does not).
+  reg [1:0] cart_ram_lane_q;
+  reg cart_ram_q;
+  always @(posedge clk_32mhz) begin
+    cart_ram_lane_q <= c64_cart_addr[1:0];
+    cart_ram_q <= c64_cart_ram;
+  end
+  wire [31:0] cart_ram_a_dout, cart_ram_b_dout;
+  wire ss_cart_bridge_wr = bridge_wr && (bridge_addr[31:15] == 17'h16001);  // 0xB000_8000
+  genvar ci;
+  generate
+    for (ci = 0; ci < 4; ci = ci + 1) begin : cart_ram_lane
+      bram_block_dp #(
+          .DATA(8),
+          .ADDR(13)
+      ) u_lane (
+          .a_clk (clk_32mhz),
+          .a_wr  (wipe_on | (c64_cart_we && c64_cart_ram && ~ss_pause && (c64_cart_addr[1:0] == ci))),
+          .a_addr(wipe_on ? wipe_cnt[12:0] : c64_cart_addr[14:2]),
+          .a_din (wipe_on ? 8'h00 : c64_cart_odata),
+          .a_dout(cart_ram_a_dout[ci*8+7:ci*8]),
+          .b_clk (clk_74a),
+          .b_wr  (ss_cart_bridge_wr),
+          .b_addr(bridge_addr[14:2]),
+          .b_din (bridge_wr_data[31-ci*8:24-ci*8]),
+          .b_dout(cart_ram_b_dout[31-ci*8:24-ci*8])
+      );
+    end
+  endgenerate
+  wire [7:0] psram_cart_data;
+  assign c64_cart_idata = cart_ram_q ? cart_ram_a_dout[cart_ram_lane_q*8+:8] : psram_cart_data;
 `ifdef __VERILATOR__XXX
   spram #(
       .aw(21),
@@ -845,7 +1010,7 @@ module core_top (
       .ce  (1'b1),
       .oe  (1'b1),
       .addr(ext_rom_cart_we ? ext_addr : c64_cart_addr),
-      .do  (c64_cart_idata),
+      .do  (psram_cart_data),
       .di  (ext_rom_cart_we ? ext_data : c64_cart_odata),
       .we  (ext_rom_cart_we | c64_cart_we)
   );
@@ -866,7 +1031,7 @@ module core_top (
   // phases of the C64 core. Since clk_8mhz and clk_32mhz are 'related
   // clocks' the tools should take care of the rest (I hope).
   wire psram_wen;
-  assign psram_wen = clk_32mhz_1mhz_ph12_en & (ext_rom_cart_we | c64_cart_we);
+  assign psram_wen = clk_32mhz_1mhz_ph12_en & (ext_rom_cart_we | (c64_cart_we & ~c64_cart_ram & ~ss_pause));
   wire psram_ren;
   assign psram_ren = clk_32mhz_1mhz_ph12_en & ~(ext_rom_cart_we | c64_cart_we);
 
@@ -883,7 +1048,7 @@ module core_top (
 
     .read_en(psram_ren),
     .read_avail(),
-    .data_out(c64_cart_idata),
+    .data_out(psram_cart_data),
 
     .busy(),
 
@@ -907,19 +1072,58 @@ module core_top (
   //
   // Memories for My1541
   //
-  spram #(
-      .aw(11),
-      .dw(8)
-  ) u_c1541_ram (
-      .clk (clk_32mhz),
-      .rst (rst),
-      .ce  (1'b1),
-      .oe  (1'b1),
-      .addr(c1541_bus_addr),
-      .do  (c1541_ram_rdata),
-      .di  (c1541_ram_wdata),
-      .we  (c1541_ram_we)
-  );
+  // 1541 RAM (2 KB) and C64 color RAM (1K x 4) as byte lanes: port A for the
+  // emulated system, port B for the savestate window (0xB000_1000 and
+  // 0xB000_1800; color RAM is one nibble per byte).
+  reg [1:0] c1541_ram_lane_q, color_lane_q;
+  always @(posedge clk_32mhz) begin
+    c1541_ram_lane_q <= c1541_bus_addr[1:0];
+    color_lane_q <= c64_bus_addr[1:0];
+  end
+  wire [31:0] c1541_ram_a_dout, c1541_ram_b_dout;
+  wire [15:0] color_a_dout;
+  wire [31:0] color_b_dout;
+  wire ss_1541_bridge_wr = bridge_wr && (bridge_addr[31:11] == 21'h160002);   // 0xB000_1000
+  wire ss_color_bridge_wr = bridge_wr && (bridge_addr[31:10] == 22'h2C0006);  // 0xB000_1800
+  genvar li;
+  generate
+    for (li = 0; li < 4; li = li + 1) begin : small_ram_lane
+      bram_block_dp #(
+          .DATA(8),
+          .ADDR(9)
+      ) u_c1541_lane (
+          .a_clk (clk_32mhz),
+          .a_wr  (wipe_on | (c1541_ram_we && ~ss_pause && (c1541_bus_addr[1:0] == li))),
+          .a_addr(wipe_on ? wipe_cnt[8:0] : c1541_bus_addr[10:2]),
+          .a_din (wipe_on ? 8'h00 : c1541_ram_wdata),
+          .a_dout(c1541_ram_a_dout[li*8+7:li*8]),
+          .b_clk (clk_74a),
+          .b_wr  (ss_1541_bridge_wr),
+          .b_addr(bridge_addr[10:2]),
+          .b_din (bridge_wr_data[31-li*8:24-li*8]),
+          .b_dout(c1541_ram_b_dout[31-li*8:24-li*8])
+      );
+      bram_block_dp #(
+          .DATA(4),
+          .ADDR(8)
+      ) u_color_lane (
+          .a_clk (clk_32mhz),
+          .a_wr  (wipe_on | (c64_color_we && ~ss_pause && (c64_bus_addr[1:0] == li))),
+          .a_addr(wipe_on ? wipe_cnt[7:0] : c64_bus_addr[9:2]),
+          .a_din (wipe_on ? 4'h0 : c64_color_wdata),
+          .a_dout(color_a_dout[li*4+3:li*4]),
+          .b_clk (clk_74a),
+          .b_wr  (ss_color_bridge_wr),
+          .b_addr(bridge_addr[9:2]),
+          .b_din (bridge_wr_data[27-li*8:24-li*8]),
+          .b_dout(color_b_dout[27-li*8:24-li*8])
+      );
+      assign color_b_dout[31-li*8:28-li*8] = 4'h0;
+    end
+  endgenerate
+  assign c1541_ram_rdata = c1541_ram_a_dout[c1541_ram_lane_q*8+:8];
+  assign c64_color_rdata = color_a_dout[color_lane_q*4+:4];
+
 
   spram #(
       .aw(14),
@@ -1018,7 +1222,10 @@ module core_top (
       32'h2000_0028: cpu_mem_rdata = cont3_trig_s;
       32'h2000_002c: cpu_mem_rdata = cont4_trig_s;
       32'h3000_000c: cpu_mem_rdata = c64_ctrl;
-      32'h3000_0100: cpu_mem_rdata = {c1541_motor_on, c1541_led_on, c1541_track_no};
+      32'h3000_0100: cpu_mem_rdata = {warp_active, c1541_motor_on, c1541_led_on, c1541_track_no};
+      32'h3000_0110: cpu_mem_rdata = {30'd0, control_mode};  // menu setting, static
+      32'h3000_0114: cpu_mem_rdata = {24'd0, ss_load_cnt};  // completed state loads
+      32'h3000_011c: cpu_mem_rdata = {31'd0, wipe_busy};
       32'h4xxx_xxxx: cpu_mem_rdata = bridge_rdata;
       32'h7xxx_xxxx: cpu_mem_rdata = bridge_dpram_rdata;
       32'h8xxx_xxxx: cpu_mem_rdata = c1541_track_ram_rdata;
@@ -1034,17 +1241,47 @@ module core_top (
       osd_ctrl <= cpu_mem_wdata;
   end
 
-  reg [6:0] c64_ctrl;
+  reg [7:0] c64_ctrl;
+  reg ss_ctrl_tgl = 0;  // savestate load -> 8 MHz: restore cartridge type
+  reg [7:0] ss_ctrl_val;
+  wire ss_ctrl_tgl_s;
+  reg ss_ctrl_seen = 0;
+  synch_3 s_ss_ctrl (ss_ctrl_tgl, ss_ctrl_tgl_s, clk_8mhz);
+  always @(posedge clk_8mhz) ss_ctrl_seen <= ss_ctrl_tgl_s;
+  reg cart_freeze;  // freeze button for Action Replay / Retro Replay
   reg [12:0] c1541_track_len;
+  reg [7:0] c1541_track_ack;  // {valid, track_no}: BIOS has this track in track RAM
   always @(posedge clk_8mhz) begin
-    if (rst) c64_ctrl <= 0;
+    if (rst) begin
+      c64_ctrl <= 0;
+      cart_freeze <= 0;
+    end
+    else if (ss_ctrl_tgl_s != ss_ctrl_seen)
+      c64_ctrl[7:5] <= ss_ctrl_val[7:5];  // savestate load: cartridge type
     else if (cpu_mem_addr == 32'h3000000c && cpu_mem_valid && cpu_mem_wstrb == 4'b1111)
-      c64_ctrl <= cpu_mem_wdata[6:0];
+      c64_ctrl <= cpu_mem_wdata[7:0];
+    else if (cpu_mem_addr == 32'h30000010 && cpu_mem_valid && cpu_mem_wstrb == 4'b1111)
+      cart_freeze <= cpu_mem_wdata[0];
+    else if (cpu_mem_addr == 32'h30000108 && cpu_mem_valid && cpu_mem_wstrb == 4'b1111)
+      c1541_track_ack <= cpu_mem_wdata[7:0];
     else if (cpu_mem_addr == 32'h30000104 && cpu_mem_valid && cpu_mem_wstrb == 4'b1111) begin
       c1541_track_len <= cpu_mem_wdata[12:0];
       $display("track_len: %d, track_no: %d", c1541_track_len, c1541_track_no);
     end
   end
+
+  // Set by the BIOS once the ROMs are loaded and the C64 is out of reset. On
+  // wake from sleep the Pocket can restore a state before that; it then stays
+  // paused until this is set (it would otherwise run without ROMs, or be reset).
+  always @(posedge clk_8mhz)
+    if (cpu_mem_addr == 32'h3000011c && cpu_mem_valid && !cpu_mem_ready && cpu_mem_wstrb == 4'b1111)
+      wipe_tgl <= ~wipe_tgl;
+
+  reg bios_ready;
+  always @(posedge clk_8mhz)
+    if (rst) bios_ready <= 0;
+    else if (cpu_mem_addr == 32'h30000118 && cpu_mem_valid && cpu_mem_wstrb == 4'b1111)
+      bios_ready <= cpu_mem_wdata[0];
 
   reg [63:0] keyboard_mask;
   always @(posedge clk_8mhz) begin
@@ -1075,6 +1312,7 @@ module core_top (
         32'h5000_xxxx: cpu_mem_ready <= ~cpu_mem_ready & cpu_mem_valid & ext_ram_done;
         32'h51xx_xxxx: cpu_mem_ready <= ~cpu_mem_ready & cpu_mem_valid & clk_8mhz_1mhz_ph1_en;
         32'h5xxx_xxxx: cpu_mem_ready <= ~cpu_mem_ready & cpu_mem_valid;
+        32'h6xxx_xxxx: cpu_mem_ready <= ~cpu_mem_ready & cpu_mem_valid;
         32'h7xxx_xxxx: cpu_mem_ready <= ~cpu_mem_ready & cpu_mem_valid;
         32'h8xxx_xxxx: cpu_mem_ready <= ~cpu_mem_ready & cpu_mem_valid;
         32'h9xxx_xxxx: cpu_mem_ready <= ~cpu_mem_ready & cpu_mem_valid;
@@ -1143,6 +1381,8 @@ module core_top (
   reg [1:0] control_mode; // 0: Standard, 1: Platformer (No D-Pad Up), 2: Driving (L=Down, R=Up)
   reg       sid_model;    // 0: 6581, 1: 8580
   reg       sid_dual;     // 0: Mono, 1: Dual SID (Stereo)
+  reg       warp_mode;    // 0: Off, 1: Auto while the drive motor runs
+  reg [1:0] drive_snd_level; // 0: Off, 1: Low, 2: Medium, 3: High
 
   initial begin
     osd_offset_x <= 1;
@@ -1150,7 +1390,25 @@ module core_top (
     control_mode <= 0;
     sid_model    <= 0; // Default to 6581
     sid_dual     <= 0; // Default to Mono
+    warp_mode    <= 1; // Auto
+    drive_snd_level <= 2; // Medium
   end
+
+  // 1541 drive sounds (mixed into the audio output above)
+  drive_sound u_drive_sound (
+      .clk(clk_32mhz),
+      .motor_on(c1541_motor_on),
+      .disk_in(c1541_track_len != 0),
+      .head_phase(c1541_head_phase),
+      .head_at_stop(c1541_track_no == 0),
+      .level(drive_snd_level),
+      .sample(drive_snd),
+      // Sample file from the BIOS (byte stores to 0x6000_0000)
+      .wr_clk(clk_8mhz),
+      .wr_en(cpu_mem_valid && !cpu_mem_ready && cpu_mem_addr[31:28] == 4'h6 && |cpu_mem_wstrb),
+      .wr_addr({cpu_mem_addr[13:2], cpu_mem_wstrb[3] | cpu_mem_wstrb[2], cpu_mem_wstrb[3] | cpu_mem_wstrb[1]}),
+      .wr_data(cpu_mem_wdata[7:0])
+  );
 
   always @(posedge clk_74a) begin
     // Values written by APF during core boot
@@ -1161,8 +1419,30 @@ module core_top (
         32'hA000_0008: control_mode <= bridge_wr_data[1:0];
         32'hA000_000C: sid_model    <= bridge_wr_data[0];
         32'hA000_0010: sid_dual     <= bridge_wr_data[0];
+        32'hA000_0014: warp_mode    <= bridge_wr_data[0];
+        32'hA000_0018: drive_snd_level <= bridge_wr_data[1:0];
       endcase
     end
+  end
+
+  // Menu readback: the Pocket reads each setting before writing it back, so
+  // return the whole word last written (latched on bridge_rd, like the rest)
+  (* ramstyle = "logic" *) reg [31:0] ia_word[0:6];
+  reg [31:0] ia_rd_q;
+  initial begin
+    ia_word[0] = 1;
+    ia_word[1] = 1;
+    ia_word[2] = 0;
+    ia_word[3] = 0;
+    ia_word[4] = 0;
+    ia_word[5] = 1;
+    ia_word[6] = 2;
+  end
+  always @(posedge clk_74a) begin
+    if (bridge_wr && bridge_addr[31:5] == 27'h500_0000 && bridge_addr[4:2] != 3'd7)
+      ia_word[bridge_addr[4:2]] <= bridge_wr_data;
+    if (bridge_rd)
+      ia_rd_q <= (bridge_addr[31:5] == 27'h500_0000 && bridge_addr[4:2] != 3'd7) ? ia_word[bridge_addr[4:2]] : 32'h0;
   end
 
   reg [8:0] video_pos_x;
@@ -1325,5 +1605,527 @@ module core_top (
       );
     end
   endgenerate
+
+  //
+  // Warp mode
+  //
+  // While the 1541 motor runs, sys_ce fires on every 32 MHz cycle so the C64
+  // and the drive run 4x faster, still in lockstep with each other, so every
+  // loader works. Video sync then comes from a reference copy of the VIC-II
+  // raster that keeps real time; the picture is black and audio is muted.
+  // When warp ends the system stalls until its raster lines up with the
+  // reference again (at most one frame) and the VIC-II takes over seamlessly.
+  //
+  wire warp_mode_s;
+  synch_3 s_warp_mode (warp_mode, warp_mode_s, clk_32mhz);
+
+  wire ref_tick = (ref32[1:0] == 2'b11);  // real-time 8 MHz step
+  wire ce_1x = ref_tick && (tk == ref32[4:2]);
+
+  // Shadow of the VIC-II raster counters (vicii.py: x wraps at 0x1f7, y at
+  // 311, cycle restarts at x == 0x190 and counts ph1). Like the VIC-II they
+  // reset with ph_synced_rst regardless of sys_ce.
+  localparam [8:0] VIC_X_LAST = 9'h190;
+  reg [8:0] sx, sy;
+  reg [5:0] scyc;
+  wire [8:0] sx_n = (sx == 9'h1f7) ? 9'd0 : sx + 1'b1;
+  wire [8:0] sy_n = (sx == VIC_X_LAST) ? ((sy == 9'd311) ? 9'd0 : sy + 1'b1) : sy;
+  wire [5:0] scyc_n = (sx == VIC_X_LAST) ? 6'd1 : (tk == 3'b000) ? scyc + 1'b1 : scyc;
+  wire [8:0] sx_d = ph_synced_rst ? 9'd0 : sys_ce ? sx_n : sx;
+  wire [8:0] sy_d = ph_synced_rst ? 9'd0 : sys_ce ? sy_n : sy;
+  wire [5:0] scyc_d = ph_synced_rst ? 6'd0 : sys_ce ? scyc_n : scyc;
+  always @(posedge clk_32mhz) begin
+    sx <= ss_glue_load ? ss_glue[8:0] : sx_d;
+    sy <= ss_glue_load ? ss_glue[17:9] : sy_d;
+    scyc <= ss_glue_load ? ss_glue[23:18] : scyc_d;
+  end
+
+  // Reference raster: follows the shadow while locked, free-runs in real time
+  // otherwise.
+  reg vid_locked_r;
+  reg [8:0] rx, ry;
+  reg [5:0] rcyc;
+  wire [8:0] rx_n = (rx == 9'h1f7) ? 9'd0 : rx + 1'b1;
+  wire [8:0] ry_n = (rx == VIC_X_LAST) ? ((ry == 9'd311) ? 9'd0 : ry + 1'b1) : ry;
+  wire [5:0] rcyc_n = (rx == VIC_X_LAST) ? 6'd1 : (ref32[4:2] == 3'b000) ? rcyc + 1'b1 : rcyc;
+  always @(posedge clk_32mhz) begin
+    if (vid_locked_r) begin
+      rx <= sx_d;
+      ry <= sy_d;
+      rcyc <= scyc_d;
+    end else if (ref_tick) begin
+      rx <= rx_n;
+      ry <= ry_n;
+      rcyc <= rcyc_n;
+    end
+  end
+
+  assign gen_hs = (rx == VIC_X_LAST);
+  assign gen_vs = (ry == 9'd0) && (rx == VIC_X_LAST - 9'd3);
+  assign gen_de = (rcyc >= 6'd13) && (rcyc < 6'd61) && (ry >= 9'h010) && (ry <= 9'h117);
+
+  // Auto trigger: motor on for ~20 ms starts warp, off for ~250 ms ends it
+  // (real time, counted in ref_tick = 8 MHz).
+  localparam [21:0] MOTOR_ON_TICKS = 22'd160000;
+  localparam [21:0] MOTOR_OFF_TICKS = 22'd2000000;
+  reg warp_req;
+  reg [21:0] motor_tmr;
+  always @(posedge clk_32mhz) begin
+    if (rst) begin
+      warp_req <= 0;
+      motor_tmr <= 0;
+    end else if (ref_tick) begin
+      if (c1541_motor_on == warp_req) motor_tmr <= 0;
+      else if (motor_tmr >= (c1541_motor_on ? MOTOR_ON_TICKS : MOTOR_OFF_TICKS)) begin
+        warp_req <= c1541_motor_on;
+        motor_tmr <= 0;
+      end else motor_tmr <= motor_tmr + 1'b1;
+    end
+  end
+
+  // A new controller or keyboard press during warp cancels it until the motor
+  // stops (the player wants to interact; a held key would also last 4x
+  // longer in emulated time). Releases don't count: D64 autoboot lets go of
+  // RETURN after the load has already started.
+  reg [15:0] key_prev;
+  reg [63:0] kbd_prev;
+  reg warp_inhibit;
+  always @(posedge clk_32mhz) begin
+    key_prev <= cont1_key_s;
+    kbd_prev <= keyboard_mask;
+    if (rst || !warp_req) warp_inhibit <= 0;
+    else if (warp_active && ((|(cont1_key_s & ~key_prev)) || (|(keyboard_mask & ~kbd_prev)))) warp_inhibit <= 1;
+  end
+
+  // No warp while a cartridge is mapped in (PSRAM accesses are paced in real
+  // time; a Retro Replay that has switched itself off is fine) or during
+  // C64 reset.
+  always @(posedge clk_32mhz) begin
+    if (rst) warp_active <= 0;
+    else warp_active <= warp_mode_s && warp_req && !warp_inhibit && !c64_cart_active && !ph_synced_rst;
+  end
+
+  // Track change freeze: in warp the BIOS's 10 ms track synthesis delay would
+  // be 40 ms of emulated time, so once the head has settled (~1 ms emulated)
+  // the system waits until the BIOS acknowledges the new track. Never while
+  // the BIOS is blocked on a C64 RAM write, and never longer than ~100 ms.
+  localparam [13:0] TRACK_SETTLE_STEPS = 14'd8000;
+  localparam [19:0] FREEZE_TIMEOUT_TICKS = 20'd800000;
+  reg [6:0] trk_prev;
+  reg [13:0] trk_settle;
+  reg [19:0] frz_tmr;
+  reg frz_timeout;
+  wire trk_pending = c1541_track_ack[7] && (c1541_track_ack[6:0] != c1541_track_no);
+  wire warp_freeze = warp_active && trk_pending && (trk_settle >= TRACK_SETTLE_STEPS) &&
+                     !ext_ram_we && !frz_timeout;
+  always @(posedge clk_32mhz) begin
+    trk_prev <= c1541_track_no;
+    if (c1541_track_no != trk_prev) trk_settle <= 0;
+    else if (sys_ce && trk_settle != 14'h3fff) trk_settle <= trk_settle + 1'b1;
+
+    if (!trk_pending) frz_timeout <= 0;
+    else if (frz_tmr == FREEZE_TIMEOUT_TICKS) frz_timeout <= 1;
+
+    if (!warp_freeze) frz_tmr <= 0;
+    else if (ref_tick) frz_tmr <= frz_tmr + 1'b1;
+  end
+
+  // Relock: after warp, step only when the shadow raster equals the reference
+  // (same x, y, cycle and phase). If that ever fails, give up after ~50 ms and
+  // accept a one-off sync jump rather than stalling.
+  localparam [18:0] RELOCK_TIMEOUT_TICKS = 19'd400000;
+  wire relock_match = ce_1x && (sx == rx) && (sy == ry) && (scyc == rcyc);
+  reg [18:0] relock_tmr;
+  always @(posedge clk_32mhz) begin
+    if (rst) begin
+      vid_locked_r <= 1;
+      relock_tmr <= 0;
+    end else if (warp_active || ss_pause) begin
+      vid_locked_r <= 0;
+      relock_tmr <= 0;
+    end else if (!vid_locked_r) begin
+      if (relock_match || relock_tmr == RELOCK_TIMEOUT_TICKS) vid_locked_r <= 1;
+      if (ref_tick) relock_tmr <= relock_tmr + 1'b1;
+    end
+  end
+  wire relock_now = !vid_locked_r && (relock_match || (relock_tmr == RELOCK_TIMEOUT_TICKS && ce_1x));
+
+  assign sys_ce = ss_pause ? 1'b0 :
+                  warp_active ? !warp_freeze : (vid_locked_r ? ce_1x : relock_now);
+  assign vid_locked = vid_locked_r;
+  assign audio_mute = !vid_locked_r;
+
+  //
+  // Savestates
+  //
+  // Bridge window 0xB000_0000, SS_SIZE bytes:
+  //   0xB000_0000  state page, 512 words (u_ss_regs):
+  //                  0 magic "C64S"   1 version   2 C64 chain hash
+  //                  3 1541 chain hash  4 C64 words  5 1541 words
+  //                  6 c64_ctrl  7 glue {tk, ph_synced_rst, VIC raster shadow}
+  //                  64..   C64 scan chain (myc64-rtl/savestate.py)
+  //                  192..  1541 scan chain
+  //                  256..319  SID registers, one byte per word
+  //   0xB000_1000  1541 RAM, 2 KB
+  //   0xB000_1800  color RAM, 1 KB (low nibbles)
+  //   0xB000_8000  cartridge RAM, 32 KB
+  //   0xB001_0000  C64 RAM, 64 KB
+  // Memories are live dual-port views; the system is paused (sys_ce = 0)
+  // while they are read or written. Save: pause, capture the T65s, rotate the
+  // chains into the state page, report done, stay paused until the Pocket has
+  // read the last word (or ~2 s). Load: the first window write pauses; the
+  // 0x00A4 start checks the header, shifts the chains back in, loads the T65s,
+  // restores glue and SID, and resumes. Video relocks like after warp.
+  //
+  // Not saved yet: cartridge ROM/flash contents (reloaded from the CRT), SID internals
+  // (oscillators and envelopes restart from the registers), BIOS state.
+  //
+  localparam [31:0] SS_MAGIC = 32'h4336_3453;  // "C64S"
+  localparam [31:0] SS_VERSION = 32'd2;
+  localparam [8:0] SS_W_C64 = 9'd64;
+  localparam [8:0] SS_W_1541 = 9'd192;
+  localparam [8:0] SS_W_SID = 9'd256;
+
+  // State page
+  reg [8:0] ss_ra_addr;
+  reg ss_ra_wr;
+  reg [31:0] ss_ra_din;
+  wire [31:0] ss_ra_dout;
+  wire [31:0] ss_rb_dout;
+  bram_block_dp #(
+      .DATA(32),
+      .ADDR(9)
+  ) u_ss_regs (
+      .a_clk (clk_32mhz),
+      .a_wr  (ss_ra_wr),
+      .a_addr(ss_ra_addr),
+      .a_din (ss_ra_din),
+      .a_dout(ss_ra_dout),
+      .b_clk (clk_74a),
+      .b_wr  (bridge_wr && bridge_addr[31:11] == 21'h160000),  // 0xB000_0000
+      .b_addr(bridge_addr[10:2]),
+      .b_din (bridge_wr_data),
+      .b_dout(ss_rb_dout)
+  );
+
+  // Bridge read mux (region select registered like the BRAM outputs)
+  reg [2:0] ss_rd_region;
+  always @(posedge clk_74a)
+    ss_rd_region <= bridge_addr[16] ? 3'd3 : bridge_addr[15] ? 3'd4 :
+                    (bridge_addr[12] ? (bridge_addr[11] ? 3'd2 : 3'd1) : 3'd0);
+  assign ss_bridge_rd_data = (ss_rd_region == 3'd4) ? cart_ram_b_dout :
+                             (ss_rd_region == 2'd3) ? c64_ram_b_dout :
+                             (ss_rd_region == 2'd2) ? color_b_dout :
+                             (ss_rd_region == 2'd1) ? c1541_ram_b_dout : ss_rb_dout;
+  // Like the template's command registers, read data is latched on
+  // bridge_rd, which comes after the bridge has sampled the word: the Pocket
+  // gets each word one read later and expects exactly that (answering at once
+  // shifted saves by a word).
+  always @(posedge clk_74a) if (bridge_rd) ss_bridge_rd_q <= ss_bridge_rd_data;
+
+  // Bridge-domain events toggled into the system domain
+  reg ss_last_rd_tgl = 0;  // Pocket read the last word of the blob
+  reg ss_wr_seen_tgl = 0;  // Pocket wrote into the window (a load begins)
+  always @(posedge clk_74a) begin
+    if (bridge_rd && bridge_addr == 32'hB000_0000 + SS_SIZE - 4) ss_last_rd_tgl <= ~ss_last_rd_tgl;
+    if (bridge_wr && bridge_addr[31:28] == 4'hB) ss_wr_seen_tgl <= ~ss_wr_seen_tgl;
+  end
+
+  wire ss_req_tgl_s, ss_req_op_s, ss_last_rd_s, ss_wr_seen_s;
+  synch_3 s_ss_req (ss_req_tgl, ss_req_tgl_s, clk_32mhz);
+  synch_3 s_ss_op (ss_req_op, ss_req_op_s, clk_32mhz);
+  synch_3 s_ss_lrd (ss_last_rd_tgl, ss_last_rd_s, clk_32mhz);
+  synch_3 s_ss_wrs (ss_wr_seen_tgl, ss_wr_seen_s, clk_32mhz);
+
+  // The Pocket may restore a sleep state while the core is still held in reset
+  // (reset_n low), so this logic only has a power-on reset; such a load is
+  // acknowledged at once and applied when reset is released and the BIOS is ready.
+  reg [3:0] ss_por = 0;
+  always @(posedge clk_32mhz) if (!ss_por[3]) ss_por <= ss_por + 1'b1;
+  wire ss_rst = !ss_por[3];
+
+  localparam [3:0] SS_IDLE = 4'd0, SS_SV_SETTLE = 4'd1, SS_SV_CAPTURE = 4'd2, SS_SV_C64 = 4'd3,
+                   SS_SV_1541 = 4'd4, SS_SV_HDR = 4'd5, SS_SV_SID = 4'd6, SS_HOLD = 4'd7,
+                   SS_LD_HDR = 4'd8, SS_LD_C64 = 4'd9, SS_LD_1541 = 4'd10, SS_LD_CPU = 4'd11,
+                   SS_LD_SID = 4'd12, SS_LD_DONE = 4'd13, SS_LD_WAIT = 4'd14;
+  reg [3:0] ss_state;
+  reg [8:0] ss_k;          // word / register index within the current step
+  reg ss_rd_phase;         // load: 0 = address issued, 1 = data available
+  reg ss_req_seen, ss_last_rd_seen, ss_wr_seen;
+  reg [2:0] ss_req_dly;    // let ss_req_op settle after the toggle
+  reg [26:0] ss_tmr;       // bit 26 = ~2 s at 32 MHz
+  reg ss_hold_read;        // save done, waiting for the Pocket to read it
+  reg ss_hold_load;        // blob being written, waiting for the load start
+  reg ss_hdr_ok;
+  reg [7:0] ss_ld_ctrl;
+
+  // Chain control is combinational on the state so data and shift line up
+  assign ss_c64_shift = (ss_state == SS_SV_C64) || (ss_state == SS_LD_C64 && ss_rd_phase);
+  assign ss_1541_shift = (ss_state == SS_SV_1541) || (ss_state == SS_LD_1541 && ss_rd_phase);
+  assign ss_c64_si = (ss_state == SS_SV_C64) ? ss_c64_so : ss_ra_dout;
+  assign ss_1541_si = (ss_state == SS_SV_1541) ? ss_1541_so : ss_ra_dout;
+  assign ss_capture = (ss_state == SS_SV_CAPTURE);
+  assign ss_cpu_load = (ss_state == SS_LD_CPU);
+  assign ss_rst_load = (ss_state == SS_LD_C64) && ss_hdr_ok && (ss_k == 0) && !ss_rd_phase;
+
+  wire [31:0] ss_glue_now = {4'd0, tk, ph_synced_rst, scyc, sy, sx};
+
+  always @(*) begin
+    ss_ra_wr = 0;
+    ss_ra_din = 32'd0;
+    case (ss_state)
+      SS_SV_C64: begin
+        ss_ra_wr = 1;
+        ss_ra_din = ss_c64_so;
+      end
+      SS_SV_1541: begin
+        ss_ra_wr = 1;
+        ss_ra_din = ss_1541_so;
+      end
+      SS_SV_HDR: begin
+        ss_ra_wr = 1;
+        case (ss_k[2:0])
+          3'd0: ss_ra_din = SS_MAGIC;
+          3'd1: ss_ra_din = SS_VERSION;
+          3'd2: ss_ra_din = ss_c64_hash;
+          3'd3: ss_ra_din = ss_1541_hash;
+          3'd4: ss_ra_din = {16'd0, ss_c64_words};
+          3'd5: ss_ra_din = {16'd0, ss_1541_words};
+          3'd6: ss_ra_din = {24'd0, c64_ctrl};
+          default: ss_ra_din = ss_glue_now;
+        endcase
+      end
+      SS_SV_SID: begin
+        ss_ra_wr = 1;
+        ss_ra_din = {24'd0, ss_sid_regs[ss_k[5:0]]};
+      end
+      default: ;
+    endcase
+  end
+
+  wire bios_ready_s;
+  synch_3 s_bios_ready (bios_ready, bios_ready_s, clk_32mhz);
+
+  always @(posedge clk_32mhz) begin
+    ss_glue_load <= 0;
+    ss_sid_inject <= 0;
+    if (ss_rst) begin
+      ss_state <= SS_IDLE;
+      ss_pause <= 0;
+      ss_ack_tgl <= 0;
+      ss_save_res <= 0;
+      ss_load_res <= 0;
+      ss_req_seen <= 0;
+      ss_last_rd_seen <= 0;
+      ss_wr_seen <= 0;
+      ss_req_dly <= 0;
+      ss_tmr <= 0;
+      ss_hold_read <= 0;
+      ss_hold_load <= 0;
+      ss_k <= 0;
+      ss_rd_phase <= 0;
+      ss_ra_addr <= 0;
+      ss_load_cnt <= 0;
+    end else begin
+      ss_tmr <= (ss_hold_read || ss_hold_load) ? ss_tmr + 1'b1 : 27'd0;
+
+      // A write into the window: a load is coming, stop the system
+      if (ss_wr_seen_s != ss_wr_seen) begin
+        ss_wr_seen <= ss_wr_seen_s;
+        if (ss_state == SS_IDLE || ss_state == SS_HOLD) begin
+          ss_state <= SS_IDLE;
+          ss_pause <= 1;
+          ss_hold_load <= 1;
+          ss_hold_read <= 0;
+        end
+      end
+
+      if (ss_last_rd_s != ss_last_rd_seen) begin
+        ss_last_rd_seen <= ss_last_rd_s;
+        if (ss_hold_read) begin
+          ss_hold_read <= 0;
+          ss_pause <= 0;
+          ss_state <= SS_IDLE;
+        end
+      end
+
+      // Never stay stopped if the Pocket goes away mid-transfer
+      if (ss_tmr[26]) begin
+        ss_hold_read <= 0;
+        ss_hold_load <= 0;
+        ss_pause <= 0;
+        ss_state <= SS_IDLE;
+      end
+
+      case (ss_state)
+        SS_IDLE, SS_HOLD: begin
+          if (ss_req_tgl_s != ss_req_seen) begin
+            if (ss_req_dly != 3'd7) ss_req_dly <= ss_req_dly + 1'b1;
+            else begin
+              ss_req_seen <= ss_req_tgl_s;
+              ss_req_dly <= 0;
+              ss_pause <= 1;
+              ss_hold_read <= 0;
+              ss_hold_load <= 0;
+              ss_k <= 0;
+              ss_rd_phase <= 0;
+              if (!ss_req_op_s) begin
+                ss_state <= SS_SV_SETTLE;
+              end else if (rst || !bios_ready_s) begin
+                // Wake from sleep: the Pocket waits for this load before it
+                // releases reset, so report it done and apply it afterwards
+                ss_load_res <= 2'd2;
+                ss_ack_tgl <= ss_req_tgl_s;
+                ss_state <= SS_LD_WAIT;
+              end else begin
+                ss_state <= SS_LD_HDR;
+                ss_ra_addr <= 0;
+                ss_hdr_ok <= 1;
+              end
+            end
+          end
+        end
+
+        SS_LD_WAIT: begin
+          if (!rst && bios_ready_s) begin
+            ss_state <= SS_LD_HDR;
+            ss_ra_addr <= 0;
+            ss_hdr_ok <= 1;
+          end
+        end
+
+        // ---- save
+        SS_SV_SETTLE: begin
+          ss_k <= ss_k + 1'b1;
+          if (ss_k == 9'd7) ss_state <= SS_SV_CAPTURE;
+        end
+        SS_SV_CAPTURE: begin
+          ss_k <= 0;
+          ss_ra_addr <= SS_W_C64;
+          ss_state <= SS_SV_C64;
+        end
+        SS_SV_C64: begin
+          ss_ra_addr <= ss_ra_addr + 1'b1;
+          ss_k <= ss_k + 1'b1;
+          if (ss_k == ss_c64_words - 1) begin
+            ss_k <= 0;
+            ss_ra_addr <= SS_W_1541;
+            ss_state <= SS_SV_1541;
+          end
+        end
+        SS_SV_1541: begin
+          ss_ra_addr <= ss_ra_addr + 1'b1;
+          ss_k <= ss_k + 1'b1;
+          if (ss_k == ss_1541_words - 1) begin
+            ss_k <= 0;
+            ss_ra_addr <= 0;
+            ss_state <= SS_SV_HDR;
+          end
+        end
+        SS_SV_HDR: begin
+          ss_ra_addr <= ss_ra_addr + 1'b1;
+          ss_k <= ss_k + 1'b1;
+          if (ss_k == 9'd7) begin
+            ss_k <= 0;
+            ss_ra_addr <= SS_W_SID;
+            ss_state <= SS_SV_SID;
+          end
+        end
+        SS_SV_SID: begin
+          ss_ra_addr <= ss_ra_addr + 1'b1;
+          ss_k <= ss_k + 1'b1;
+          if (ss_k == 9'd63) begin
+            ss_save_res <= 2'd2;
+            ss_ack_tgl <= ss_req_seen;
+            ss_hold_read <= 1;
+            ss_state <= SS_HOLD;
+          end
+        end
+
+        // ---- load (port A reads have one cycle of latency: ss_rd_phase)
+        SS_LD_HDR: begin
+          ss_rd_phase <= ~ss_rd_phase;
+          if (!ss_rd_phase) begin
+            ss_ra_addr <= ss_ra_addr;  // data for ss_k arrives next cycle
+          end else begin
+            case (ss_k[2:0])
+              3'd0: if (ss_ra_dout != SS_MAGIC) ss_hdr_ok <= 0;
+              3'd1: if (ss_ra_dout != SS_VERSION) ss_hdr_ok <= 0;
+              3'd2: if (ss_ra_dout != ss_c64_hash) ss_hdr_ok <= 0;
+              3'd3: if (ss_ra_dout != ss_1541_hash) ss_hdr_ok <= 0;
+              3'd6: ss_ld_ctrl <= ss_ra_dout[7:0];
+              3'd7: ss_glue <= ss_ra_dout;
+              default: ;
+            endcase
+            ss_k <= ss_k + 1'b1;
+            ss_ra_addr <= ss_ra_addr + 1'b1;
+            if (ss_k == 9'd7) begin
+              ss_k <= 0;
+              ss_ra_addr <= SS_W_C64;
+              ss_state <= SS_LD_C64;
+            end
+          end
+        end
+        SS_LD_C64: begin
+          if (!ss_hdr_ok) begin
+            // Not a state from this core build: leave the system untouched
+            ss_load_res <= 2'd3;
+            ss_ack_tgl <= ss_req_seen;
+            ss_pause <= 0;
+            ss_state <= SS_IDLE;
+          end else begin
+            ss_rd_phase <= ~ss_rd_phase;
+            if (ss_rd_phase) begin  // shift happens this cycle (see ss_c64_shift)
+              ss_k <= ss_k + 1'b1;
+              ss_ra_addr <= ss_ra_addr + 1'b1;
+              if (ss_k == ss_c64_words - 1) begin
+                ss_k <= 0;
+                ss_ra_addr <= SS_W_1541;
+                ss_state <= SS_LD_1541;
+              end
+            end
+          end
+        end
+        SS_LD_1541: begin
+          ss_rd_phase <= ~ss_rd_phase;
+          if (ss_rd_phase) begin
+            ss_k <= ss_k + 1'b1;
+            ss_ra_addr <= ss_ra_addr + 1'b1;
+            if (ss_k == ss_1541_words - 1) begin
+              ss_k <= 0;
+              ss_ra_addr <= SS_W_SID;
+              ss_state <= SS_LD_CPU;
+            end
+          end
+        end
+        SS_LD_CPU: begin  // ss_cpu_load is high for this cycle
+          ss_glue_load <= 1;
+          ss_ctrl_val <= ss_ld_ctrl;
+          ss_ctrl_tgl <= ~ss_ctrl_tgl;
+          ss_rd_phase <= 0;
+          ss_state <= SS_LD_SID;
+        end
+        SS_LD_SID: begin
+          ss_rd_phase <= ~ss_rd_phase;
+          if (ss_rd_phase) begin
+            ss_sid_inject <= 1;
+            ss_sid_idx <= ss_k[5:0];
+            ss_sid_inject_data <= ss_ra_dout[7:0];
+            ss_k <= ss_k + 1'b1;
+            ss_ra_addr <= ss_ra_addr + 1'b1;
+            if (ss_k == 9'd63) ss_state <= SS_LD_DONE;
+          end
+        end
+        SS_LD_DONE: begin
+          ss_load_res <= 2'd2;
+          ss_ack_tgl <= ss_req_seen;
+          ss_load_cnt <= ss_load_cnt + 1'b1;
+          ss_pause <= 0;
+          ss_state <= SS_IDLE;
+        end
+        default: ss_state <= SS_IDLE;
+      endcase
+    end
+  end
 
 endmodule

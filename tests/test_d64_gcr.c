@@ -9,6 +9,7 @@
 #undef C1541_TRACK_RAM
 #undef C1541_TRACK_LEN
 #undef C1541_STATUS
+#undef C1541_TRACK_ACK
 
 static uint8_t mock_track_ram[8192];
 static uint32_t mock_track_len = 0;
@@ -16,6 +17,8 @@ static uint32_t mock_status = 0;
 #define C1541_TRACK_RAM mock_track_ram
 #define C1541_TRACK_LEN (&mock_track_len)
 #define C1541_STATUS ((volatile uint32_t *)&mock_status)
+static uint32_t mock_track_ack = 0;
+#define C1541_TRACK_ACK (&mock_track_ack)
 
 #define MOCK_D64_SIZE 196608
 static uint8_t mock_d64_file[MOCK_D64_SIZE];
@@ -57,6 +60,8 @@ uint8_t updated_slots = 0;
 osd_mode_t osd_mode = OSD_OFF;
 volatile uint8_t osd_dirty = 0;
 void misc_reset_core(uint8_t cart_type) { (void)cart_type; }
+void prgs_cancel(void) {}
+void status_notify(const char *msg) { (void)msg; }
 void osd_printf(int x, int y, const char *fmt, ...) { (void)x; (void)y; (void)fmt; }
 
 // Include the actual production d64.c directly to exercise its synthesize_d64_track implementation
@@ -310,6 +315,7 @@ int main() {
     d64_irq();
     assert(bridge_tx_count == 0);
     assert(d64_track_no == 1);
+    assert(mock_track_ack == (0x80 | 1)); // warp mode is told even when nothing was read
 
     // Step to track 2.0 (track_id 2): new physical track 2 -> 6 bridge tx
     mock_status = 2;

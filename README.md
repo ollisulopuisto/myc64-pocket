@@ -120,9 +120,11 @@ The core features full, native in-core `.d64` support with on-the-fly GCR bitstr
 ## Pocket Controls & In-Game Shortcuts
 
 ### Control Modes (Core Menu)
-* **Standard (D-pad & B)**: Classic joystick where D-pad Up or Face B jumps and Face Y fires (Super Mario World layout: fire left of jump), X is Space, and A is Return.
+Principle: face buttons on their own are joystick only and never type keys, so they can be mashed freely in a game. Keys and typed commands need L or R held (below).
+
+* **Standard (D-pad & B)**: Classic joystick. A, X and Y fire (A is where the Pocket's own accept button is); D-pad Up or B jumps (joystick up).
 * **Platformer (Btn B Jump)**: Pure button jump layout for platformers (*Giana Sisters*, *Turrican*, *Mayhem in Monsterland*). Button B is exclusively Jump (Up), disabling D-pad Up jump.
-* **Driving (L=Brake, R=Gas)**: Dedicated racing layout. Right trigger is Gas (Up), Left trigger is Brake/Reverse (Down).
+* **Driving (L=Brake, R=Gas)**: Dedicated racing layout. Right trigger is Gas (Up), Left trigger is Brake/Reverse (Down); all four face buttons fire. L and R are only pedals here, so the shortcut layers and typed commands are off.
 
 ### Shortcuts & Port Swap
 * **Hold L + Press Select (Joystick Port 1/2 Swap)**: Swaps joystick ports on the fly with a clear on-screen OSD notification (`[C64 JOYSTICK PORT 1/2 ACTIVE]`).
@@ -133,11 +135,14 @@ The core features full, native in-core `.d64` support with on-the-fly GCR bitstr
   * D-pad: `F2` (Up), `F4` (Right), `F6` (Down), `F8` (Left)
   * Face buttons: `Space` (A), `N` (B), `Y` (X), `2` (Y)
   * Start: `Commodore (C=)` key
-* **Base Face Buttons**:
-  * Button Y: Fire
-  * Button B: Jump (Up)
-  * Button X: `Space`
-  * Button A: `Return`
+* **Hold R (typed commands)**: types a BASIC command at the prompt
+  * A: `LOAD"*",8,1` + RETURN
+  * B: `RUN` + RETURN
+  * X: `LIST` + RETURN
+  * Y: `LOAD"$",8` + RETURN (disk directory)
+* **Base Face Buttons** (no L/R held):
+  * Buttons A, X, Y: Fire
+  * Button B: Jump (Up); fire in Driving mode
 
 ##### Windows
 
@@ -178,15 +183,23 @@ Note that on the C64 keyboard `"` is `<SHIFT>+2` and `$` is `<SHIFT>+4` (read
 the section about sticky keys for how to access the shift modifier on the
 virtual keyboard).
 
+### Cartridges
+Supported `.crt` types: Magic Desk, EasyFlash, Action Replay and Retro Replay (64K, normal mode; no flash mode or Nordic Replay). **L + R + Select** is the freeze button for Action Replay and Retro Replay. Warp stays off while a cartridge is mapped in; a Retro Replay that has switched itself off (e.g. after starting a game) no longer blocks it.
+
+### Save states and sleep
+Use the Pocket's Memories to save and load a state; the power button puts the Pocket to sleep. The disk or cartridge is not part of a state: load the same one before you load the state. A state only loads in a core version with the same internal layout, so an update can make old states unusable.
+
+### Warp (fast disk loading)
+Core menu **Warp (fast load)**: *Auto while loading* (default) or *Off*. In Auto, once the 1541 motor has run for ~20 ms the whole C64 and drive run 4x faster, together, so custom fastloaders and copy protection keep working. The screen goes black (the drive status bar shows `WARP`) and sound is muted; ~250 ms after the motor stops the picture returns. Pressing any button or key during warp cancels it until the motor stops. Warp is not used while a cartridge is inserted.
+
 ## General usage
 
 The gamepad is mapped to the C64 joystick port as follows
 
 - **dpad** - as expected
-- **face-y** - fire button
+- **face-a, face-x, face-y** - fire button
 - **face-b** - jump (joystick up)
-- **face-x** - Space
-- **face-a** - Return
+- keys (Space, Return, ...) with L held, see above
 
 Pressing **left-of-analogue** brings up (toggles) the on-screen-display
 containing a virtual keyboard and a small menu system for settings.

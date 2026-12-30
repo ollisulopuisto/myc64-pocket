@@ -20,7 +20,7 @@
 
 #include "bios.h"
 
-static void load_crt(uint16_t slot_id) {
+static void load_crt(uint16_t slot_id, int at_boot) {
   uint8_t *ROM_LO = (uint8_t *)0x51000000;
   uint8_t *ROM_HI = ROM_LO + (1 << 19);
   uint32_t slot_length = bridge_ds_get_length(slot_id);
@@ -38,6 +38,9 @@ static void load_crt(uint16_t slot_id) {
     break;
   case 1: // Action Replay
     crt_type = 3;
+    break;
+  case 36: // Retro Replay
+    crt_type = 4;
     break;
   default: // Unsupported format
     return;
@@ -72,11 +75,29 @@ static void load_crt(uint16_t slot_id) {
     chip_packet_base += chip_packet_length;
   }
 
-  misc_reset_core(crt_type); // Reset C64 and 1541
+  if (at_boot || timer_ticks < ss_suppress_until)
+    *C64_CTRL = bits_set(*C64_CTRL, 5, 3, crt_type); // restored state: no reset
+  else
+    misc_reset_core(crt_type); // Reset C64 and 1541
+}
+
+// Before BIOS_READY: the ROM must be in place before a state restored on wake
+// runs (the C64 is still in reset, so only the cartridge type is set)
+static int crt_boot_loaded;
+void crts_boot() {
+  load_crt(CRT_SLOT_ID, 1);
+  crt_boot_loaded = 1;
 }
 
 void crts_irq() {
   if (updated_slots & (1 << CRT_SLOT_ID)) {
-    load_crt(CRT_SLOT_ID);
+    // Just after a wake the ROM loaded at boot is already in place, and
+    // rewriting it starves the running game of cartridge reads (it crashes)
+    if (crt_boot_loaded && timer_ticks < ss_suppress_until) {
+      crt_boot_loaded = 0;
+      return;
+    }
+    crt_boot_loaded = 0;
+    load_crt(CRT_SLOT_ID, 0);
   }
 }
