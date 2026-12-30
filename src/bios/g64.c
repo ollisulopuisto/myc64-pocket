@@ -34,13 +34,18 @@ static volatile uint8_t g64_loaded = 0;
 static volatile uint32_t status_bar_timeout;
 
 static void load_track(uint8_t track_id) {
+  // Empty half-tracks have offset 0: avoid a blocking wait and zero-length bridge read.
+  if (!track_offsets[track_id]) {
+    *C1541_TRACK_LEN = 0;
+    return;
+  }
   while ((*TARGET_0 >> 16) != 0x6F6B)
     ;
 
   // On-demand lazy fetch & cache: if track size hasn't been fetched yet, read
   // the 16-bit track length prefix once and cache it in track_sizes[track_id].
   // Subsequent seeks to this track reuse the cached value with 0 bridge overhead.
-  if (track_sizes[track_id] == 0 && track_offsets[track_id]) {
+  if (track_sizes[track_id] == 0) {
     track_sizes[track_id] =
         bridge_ds_get_uint16(G64_SLOT_ID, track_offsets[track_id] - 2);
   }
