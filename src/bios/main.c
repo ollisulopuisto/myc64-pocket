@@ -33,6 +33,7 @@ void keyboard_virt_draw();
 void prgs_irq();
 
 void crts_irq();
+void crts_boot();
 
 void g64_draw_status_bar();
 void g64_irq();
@@ -57,6 +58,7 @@ uint32_t cont1_key = 0;
 
 uint64_t c64_keyb_mask = 0;
 uint64_t c64_isr_keyb_mask = 0;
+static uint8_t ss_load_seen;
 static uint8_t c64_saved_joy1 = 0;
 static uint8_t c64_saved_joy2 = 0;
 static bool mod_l_active = false;
@@ -72,7 +74,17 @@ static uint8_t joy_notify_port = 0;
 
 volatile uint8_t osd_dirty = 1;
 
+static const char *notify_msg;
+
+void status_notify(const char *msg) {
+  notify_msg = msg;
+  joy_notify_timeout = timer_ticks + 250;
+  osd_mode = OSD_STATUS_BAR;
+  osd_dirty = 1;
+}
+
 void joy_swap_notify(uint8_t port) {
+  notify_msg = 0;
   joy_notify_port = port;
   joy_notify_timeout = timer_ticks + 250; // show message for ~2.5 seconds
   osd_mode = OSD_STATUS_BAR;
@@ -96,8 +108,17 @@ int main(void) {
   bridge_ds_read(203, 0, 8192, (uint8_t *)0x50040000);
   bridge_ds_read(204, 0, 8192, (uint8_t *)(0x50040000 + 8192));
 
+  // Optional 1541 drive sound samples (Ultimate snds1541.bin layout)
+  uint32_t snd_len = bridge_ds_get_length(205);
+  if (snd_len)
+    bridge_ds_read(205, 0, MIN(snd_len, 16384), (uint8_t *)0x60000000);
+
   *C64_CTRL = bits_set(*C64_CTRL, 1, 2, 2); // Joystick1 = cont2
   *C64_CTRL = bits_set(*C64_CTRL, 3, 2, 1); // Joystick2 = cont1
+  crts_boot();
+  // A state restored on wake waits for BIOS_READY, before the C64 leaves reset
+  ss_load_seen = *SS_LOAD_CNT; // counts loads since power-on, not since reset
+  *BIOS_READY = 1;
   *C64_CTRL = bits_set(*C64_CTRL, 0, 1, 1); // Release reset for MyC64
 
   cont1_key_p = 0;
@@ -146,7 +167,10 @@ int main(void) {
       if (osd_dirty) {
         osd_dirty = 0;
         if (timer_ticks < joy_notify_timeout) {
-          osd_printf(0, 0, "[C64 JOYSTICK PORT %d ACTIVE] ", joy_notify_port);
+          if (notify_msg)
+            osd_printf(0, 0, "[%s]          ", notify_msg);
+          else
+            osd_printf(0, 0, "[C64 JOYSTICK PORT %d ACTIVE] ", joy_notify_port);
         } else if (d64_loaded) {
           d64_draw_status_bar();
         } else {
@@ -171,6 +195,14 @@ uint32_t *irq(uint32_t *regs, uint32_t irqs) {
 
   updated_slots = *UPDATED_SLOTS;
 
+  // A savestate was loaded: before the slot handlers, so updates in the same
+  // tick are already treated as plain inserts
+  uint8_t ss_load_cnt = *SS_LOAD_CNT;
+  if (ss_load_cnt != ss_load_seen) {
+    ss_load_seen = ss_load_cnt;
+    savestate_loaded();
+  }
+
   prgs_irq();
   crts_irq();
   g64_irq();
@@ -194,8 +226,14 @@ uint32_t *irq(uint32_t *regs, uint32_t irqs) {
   }
   navigation_keys_prev = navigation_keys;
 
+  // L + R + Select: cartridge freeze button, held as long as the buttons are
+  *CART_FREEZE = (osd_mode == OSD_OFF) && KEYB_DOWN(trig_l1) && KEYB_DOWN(trig_r1) &&
+                 KEYB_DOWN(face_select);
+
   if (KEYB_POSEDGE(face_select)) {
-    if (KEYB_DOWN(trig_l1)) {
+    if (KEYB_DOWN(trig_l1) && KEYB_DOWN(trig_r1)) {
+      // Freeze, see above
+    } else if (KEYB_DOWN(trig_l1)) {
       // L + Select: Swap joystick ports on the fly
       uint8_t active_port = 1;
       if (mod_l_active) {
@@ -283,9 +321,25 @@ uint32_t *irq(uint32_t *regs, uint32_t irqs) {
     keyboard_ext_handle();
   }
 
+  // Driving mode: L and R are the pedals, never shortcut modifiers
+  bool driving = (*CONTROL_MODE == 2);
+
+  if (osd_mode == OSD_OFF && !driving && KEYB_DOWN(trig_r1) && !KEYB_DOWN(trig_l1)) {
+    // R + face button: type a command at the BASIC prompt
+    if (KEYB_POSEDGE(face_a))
+      c64_type_command(C64_CMD_LOAD);
+    else if (KEYB_POSEDGE(face_b))
+      c64_type_command(C64_CMD_RUN);
+    else if (KEYB_POSEDGE(face_x))
+      c64_type_command(C64_CMD_LIST);
+    else if (KEYB_POSEDGE(face_y))
+      c64_type_command(C64_CMD_DIR);
+  }
+
   if (osd_mode == OSD_OFF) {
     bool suppress_joy = false;
-    uint64_t shortcut_mask = pocket_c64_process_shortcuts(cont1_key, &suppress_joy);
+    uint64_t shortcut_mask = pocket_c64_process_shortcuts(driving ? cont1_key & ~((1u << 8) | (1u << 9)) : cont1_key,
+                                                          &suppress_joy);
     c64_keyb_mask |= shortcut_mask;
     if (suppress_joy) {
       if (!mod_l_active) {

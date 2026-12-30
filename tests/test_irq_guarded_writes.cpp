@@ -21,7 +21,8 @@ struct Reg {
 };
 static Reg reg_osd{"OSD_CTRL"}, reg_mask0{"KEYB_MASK_0"}, reg_mask1{"KEYB_MASK_1"},
            reg_c64{"C64_CTRL"}, reg_cont1{"CONT1_KEY"}, reg_updated{"UPDATED_SLOTS"},
-           reg_target{"TARGET_0"};
+           reg_target{"TARGET_0"}, reg_freeze{"CART_FREEZE"}, reg_ss{"SS_LOAD_CNT"},
+           reg_mode{"CONTROL_MODE"}, reg_ready{"BIOS_READY"};
 
 #include "../src/bios/bios.h"
 #undef CONT1_KEY
@@ -31,6 +32,10 @@ static Reg reg_osd{"OSD_CTRL"}, reg_mask0{"KEYB_MASK_0"}, reg_mask1{"KEYB_MASK_1
 #undef C64_CTRL
 #undef TARGET_0
 #undef UPDATED_SLOTS
+#undef CART_FREEZE
+#undef SS_LOAD_CNT
+#undef CONTROL_MODE
+#undef BIOS_READY
 #define CONT1_KEY (&reg_cont1)
 #define OSD_CTRL (&reg_osd)
 #define KEYB_MASK_0 (&reg_mask0)
@@ -38,6 +43,10 @@ static Reg reg_osd{"OSD_CTRL"}, reg_mask0{"KEYB_MASK_0"}, reg_mask1{"KEYB_MASK_1
 #define C64_CTRL (&reg_c64)
 #define TARGET_0 (&reg_target)
 #define UPDATED_SLOTS (&reg_updated)
+#define CART_FREEZE (&reg_freeze)
+#define SS_LOAD_CNT (&reg_ss)
+#define CONTROL_MODE (&reg_mode)
+#define BIOS_READY (&reg_ready)
 
 void keyboard_virt_handle() {}
 void keyboard_virt_draw() {}
@@ -46,6 +55,11 @@ void misc_draw() {}
 void keyboard_ext_handle() {}
 void prgs_irq() {}
 void crts_irq() {}
+void crts_boot() {}
+static int loads_seen = 0;
+void savestate_loaded(void) { loads_seen++; }
+void c64_type_command(c64_command_t cmd) { (void)cmd; }
+uint32_t bridge_ds_get_length(uint16_t slot) { (void)slot; return 0; }
 void g64_irq() {}
 void d64_irq() {}
 void g64_draw_status_bar() {}
@@ -105,6 +119,12 @@ int main() {
   irq(regs, 0);
   CHECK(reg_osd.writes - w0 == 1);
   CHECK(reg_osd.v == 0);
+
+  // A loaded save state is handled exactly once.
+  CHECK(loads_seen == 0);
+  reg_ss.v = 1;
+  for (int i = 0; i < 10; i++) irq(regs, 0);
+  CHECK(loads_seen == 1);
 
   if (failures == 0) {
     printf("test_irq_guarded_writes: all checks passed\n");

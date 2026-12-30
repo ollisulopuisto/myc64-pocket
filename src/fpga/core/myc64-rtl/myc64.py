@@ -25,7 +25,7 @@ from vicii import VicII
 
 class Cartridge(Elaboratable):
   def __init__(self):
-    self.i_cart_type = Signal(2)
+    self.i_cart_type = Signal(3)
 
     self.i_addr = Signal(16)
     self.i_we = Signal()
@@ -46,8 +46,11 @@ class Cartridge(Elaboratable):
     self.o_mem_we = Signal()
     self.o_mem_data = Signal(8)
     self.i_mem_data = Signal(8)
+    self.o_mem_ram = Signal()  # o_mem_addr[0:15] is cartridge RAM (core_top BRAM, in savestates)
 
-    self.i_freeze = Signal()
+    self.i_freeze = Signal()  # freeze button (level)
+    self.o_io1_drive = Signal()  # cartridge answers reads in IO1 ($DExx)
+    self.o_active = Signal()  # cartridge maps something into the C64
 
   def elaborate(self, platform):
     m = Module()
@@ -55,9 +58,25 @@ class Cartridge(Elaboratable):
     reg_de00 = Signal(8)
     reg_de02 = Signal(8)
 
+    freeze_p = Signal()
+    m.d.sync += freeze_p.eq(self.i_freeze)
+    freeze_rise = self.i_freeze & ~freeze_p
+
     m.d.comb += [self.o_exrom.eq(1), self.o_game.eq(1)]
-    m.d.comb += [self.o_mem_we.eq(0)]
+    m.d.comb += [self.o_mem_we.eq(0), self.o_mem_ram.eq(0)]
     m.d.comb += [self.o_data.eq(self.i_mem_data), self.o_mem_data.eq(self.i_data)]
+    m.d.comb += [self.o_io1_drive.eq(0), self.o_nmi.eq(0), self.o_active.eq(self.i_cart_type != 0)]
+
+    # Retro Replay state (see VICE src/c64/cart/retroreplay.c)
+    rr_active = Signal(init=1)
+    rr_frozen = Signal()
+    rr_bank = Signal(3)
+    rr_cmode = Signal(2)  # bit 0: GAME asserted, bit 1: EXROM deasserted
+    rr_export_ram = Signal()
+    rr_allow_bank = Signal()
+    rr_no_freeze = Signal()
+    rr_reu_map = Signal()
+    rr_write_once = Signal()
 
     with m.Switch(self.i_cart_type):
       with m.Case(0): # No cartridge
@@ -80,7 +99,8 @@ class Cartridge(Elaboratable):
 
         m.d.comb += self.o_mem_addr.eq(Cat(self.i_addr[0:13], reg_de00[0:6], self.i_romh))
         with m.If(self.i_io2):
-          m.d.comb += [self.o_mem_addr.eq(0x100000 + self.i_addr[0:8]), self.o_mem_we.eq(self.i_we)]
+          m.d.comb += [self.o_mem_addr.eq(0x100000 + self.i_addr[0:8]), self.o_mem_we.eq(self.i_we),
+                       self.o_mem_ram.eq(1)]
 
       with m.Case(3): # Action Replay
         with m.If(~reg_de00[2]):
@@ -90,9 +110,81 @@ class Cartridge(Elaboratable):
         m.d.comb += self.o_mem_addr.eq(Cat(self.i_addr[0:13], reg_de00[3:5]))
 
         with m.If(reg_de00[5] & self.i_roml):
-          m.d.comb += [self.o_mem_addr.eq(0x10000 + self.i_addr[0:13]), self.o_mem_we.eq(self.i_we)]
+          m.d.comb += [self.o_mem_addr.eq(0x10000 + self.i_addr[0:13]), self.o_mem_we.eq(self.i_we),
+                       self.o_mem_ram.eq(1)]
         with m.If(self.i_io2): #reg_de00[5] &
-          m.d.comb += [self.o_mem_addr.eq(0x11f00 + self.i_addr[0:8]), self.o_mem_we.eq(self.i_we)]
+          m.d.comb += [self.o_mem_addr.eq(0x11f00 + self.i_addr[0:8]), self.o_mem_we.eq(self.i_we),
+                       self.o_mem_ram.eq(1)]
+
+        # Freeze: NMI while the button is held, Ultimax mode with ROM bank 0
+        m.d.comb += self.o_nmi.eq(self.i_freeze)
+        with m.If(freeze_rise):
+          m.d.sync += reg_de00.eq(0x03)
+
+      with m.Case(4): # Retro Replay (64K flash, 32K RAM; no flash mode, no Nordic Replay)
+        cmode = Signal(2)
+        m.d.comb += cmode.eq(Mux(rr_frozen, 0b11, rr_cmode))
+        ultimax = cmode == 0b11
+        game16k = cmode == 0b01
+        m.d.comb += self.o_active.eq(rr_active)
+        with m.If(rr_active):
+          m.d.comb += [self.o_game.eq(~cmode[0]), self.o_exrom.eq(cmode[1])]
+
+        rom_bank_addr = Cat(self.i_addr[0:13], rr_bank)  # 64K ROM at 0x00000
+        ram_bank = Mux(rr_allow_bank, rr_bank[0:2], 0)
+        m.d.comb += self.o_mem_addr.eq(rom_bank_addr)
+
+        # $8000-$9FFF (ROML): RAM or ROM; writes reach RAM in Ultimax mode
+        with m.If(self.i_roml):
+          with m.If(rr_export_ram):
+            m.d.comb += [self.o_mem_addr.eq(0x10000 + Cat(self.i_addr[0:13], rr_bank[0:2])),
+                         self.o_mem_we.eq(self.i_we & ultimax), self.o_mem_ram.eq(1)]
+        # ROMH: with RAM selected and AllowBank clear, bank bits 0-1 are ignored
+        with m.If(self.i_romh & rr_export_ram & ~rr_allow_bank):
+          m.d.comb += [self.o_mem_addr.eq(Cat(self.i_addr[0:13], C(0, 2), rr_bank[2])), self.o_mem_ram.eq(0)]
+
+        # IO2 ($DFxx; $DExx with the REU compatible map): last page of the bank
+        io_ram = Signal()
+        io_page = Signal(16)
+        m.d.comb += [io_ram.eq(rr_active & ~rr_frozen & rr_export_ram),
+                     io_page.eq(Mux(rr_reu_map, 0x1e00, 0x1f00) + self.i_addr[0:8])]
+        io_sel = Mux(rr_reu_map, self.i_io1 & (self.i_addr[0:8] >= 2), self.i_io2)
+        with m.If(io_sel):
+          with m.If(io_ram):
+            m.d.comb += [self.o_mem_addr.eq(0x10000 + Cat(io_page[0:13], ram_bank)),
+                         self.o_mem_we.eq(self.i_we), self.o_mem_ram.eq(1)]
+          with m.Else():
+            m.d.comb += [self.o_mem_addr.eq(Cat(io_page[0:13], rr_bank)), self.o_mem_ram.eq(0)]
+          with m.If(rr_reu_map & rr_active & ~rr_frozen & (io_ram | ~(ultimax | game16k))):
+            m.d.comb += self.o_io1_drive.eq(1)
+
+        # $DE00/$DE01 read: status
+        with m.If(self.i_io1 & rr_active & (self.i_addr[1:8] == 0)):
+          m.d.comb += [self.o_io1_drive.eq(1),
+                       self.o_data.eq(Cat(C(0, 1), rr_allow_bank, self.i_freeze, rr_bank[0:2], C(0, 1),
+                                          rr_reu_map, rr_bank[2]))]
+
+        # Register writes
+        with m.If(self.i_io1 & self.i_we & rr_active):
+          with m.If(self.i_addr[0:8] == 0x00):
+            m.d.sync += [rr_bank.eq(Cat(self.i_data[3:5], self.i_data[7])),
+                         rr_cmode.eq(self.i_data[0:2]),
+                         rr_export_ram.eq(self.i_data[5])]
+            with m.If(self.i_data[6]):
+              m.d.sync += rr_frozen.eq(0)
+            with m.If(self.i_data[2]):
+              m.d.sync += rr_active.eq(0)
+          with m.If(self.i_addr[0:8] == 0x01):
+            m.d.sync += rr_bank.eq(Cat(self.i_data[3:5], self.i_data[7]))
+            with m.If(~rr_write_once):
+              m.d.sync += [rr_allow_bank.eq(self.i_data[1]), rr_no_freeze.eq(self.i_data[2]),
+                           rr_reu_map.eq(self.i_data[6]), rr_write_once.eq(1)]
+
+        # Freeze: NMI while held, then Ultimax until $DE00 bit 6 is written
+        with m.If(~rr_no_freeze):
+          m.d.comb += self.o_nmi.eq(self.i_freeze)
+          with m.If(freeze_rise):
+            m.d.sync += [rr_active.eq(1), rr_frozen.eq(1)]
 
     return m
 
@@ -100,6 +192,11 @@ class Cartridge(Elaboratable):
 
 class MyC64(Elaboratable):
   def __init__(self):
+    self.i_freeze = Signal()  # cartridge freeze button
+    self.i_color_data = Signal(4)  # color RAM (1K x 4 at o_bus_addr[0:10])
+    self.o_color_data = Signal(4)
+    self.o_color_we = Signal()
+    self.o_cart_active = Signal()
     self.i_clk_1mhz_ph1_en = Signal()
     self.i_clk_1mhz_ph2_en = Signal()
 
@@ -131,11 +228,12 @@ class MyC64(Elaboratable):
     self.i_iec_clock_in = Signal()
     self.o_iec_clock_out = Signal()
 
-    self.i_cart_type = Signal(2)
+    self.i_cart_type = Signal(3)
     self.o_cart_addr = Signal(21)
     self.o_cart_we = Signal()
     self.i_cart_data = Signal(8)
     self.o_cart_data = Signal(8)
+    self.o_cart_ram = Signal()
 
     self.o_debug_6510_valid = Signal()
     self.o_debug_6510_sync = Signal()
@@ -148,8 +246,18 @@ class MyC64(Elaboratable):
     # step it at 8 MHz normally, or every cycle in warp mode.
     self.i_ce = Signal()
 
+    # Savestate scan chain (driven by savestate.add_scan_chain in __main__)
+    self.i_ss_shift = Signal()
+    self.i_ss_si = Signal(32)
+    self.o_ss_so = Signal(32)
+    self.i_ss_capture = Signal()
+    self.i_ss_cpu_load = Signal()
+    self.o_ss_words = Signal(16)
+    self.o_ss_hash = Signal(32)
+
     self.ports = [
         self.i_ce,
+        self.i_ss_shift, self.i_ss_si, self.o_ss_so, self.i_ss_capture, self.i_ss_cpu_load, self.o_ss_words, self.o_ss_hash,
         self.i_clk_1mhz_ph1_en, self.i_clk_1mhz_ph2_en,
         self.o_vid_rgb, self.o_vid_hsync, self.o_vid_vsync, self.o_vid_en,
         self.i_sid_data, self.o_sid_cs, self.o_sid2_cs, self.o_sid_we, self.o_sid_addr, self.o_sid_data,
@@ -157,7 +265,7 @@ class MyC64(Elaboratable):
         self.o_bus_addr, self.i_rom_char_data, self.i_rom_basic_data, self.i_rom_kernal_data,
         self.i_ram_main_data, self.o_ram_main_data, self.o_ram_main_we,
         self.o_iec_atn_out, self.i_iec_data_in , self.o_iec_data_out, self.i_iec_clock_in, self.o_iec_clock_out,
-        self.i_cart_type, self.o_cart_addr, self.o_cart_we, self.i_cart_data, self.o_cart_data,
+        self.i_cart_type, self.i_freeze, self.o_cart_active, self.i_color_data, self.o_color_data, self.o_color_we, self.o_cart_addr, self.o_cart_we, self.i_cart_data, self.o_cart_data, self.o_cart_ram,
         self.o_debug_6510_valid, self.o_debug_6510_sync, self.o_debug_6510_addr, self.o_debug_6510_data, self.o_debug_6510_regs
     ]
 
@@ -172,6 +280,7 @@ class MyC64(Elaboratable):
 
     # 6510 CPU.
     m.submodules.u_cpu = u_cpu = Cpu6510()
+    m.d.comb += u_cpu.i_ss_load.eq(self.i_ss_cpu_load)
 
     # Vic-II.
     m.submodules.u_vic = u_vic = VicII()
@@ -185,11 +294,9 @@ class MyC64(Elaboratable):
     # Cartridge.
     m.submodules.u_cart = u_cart = Cartridge()
 
-    # Color RAM.
-    u_ram_color = Memory(width=4, depth=pow(2, 10))
-    u_ram_color_rp = u_ram_color.read_port()
-    u_ram_color_wp = u_ram_color.write_port()
-    m.submodules += [u_ram_color_rp, u_ram_color_wp]
+    # Color RAM lives in core_top (so savestates can reach it); like main RAM
+    # its read data is registered one clock after the address.
+    color_rdata = self.i_color_data
 
     cpu_di = Signal(8)
     ram_cs = Signal()
@@ -214,18 +321,18 @@ class MyC64(Elaboratable):
 
     m.d.comb += [self.o_bus_addr.eq(bus_addr)]
     m.d.comb += [
-        u_ram_color_rp.addr.eq(bus_addr),
-        u_ram_color_wp.addr.eq(bus_addr),
-        u_ram_color_wp.data.eq(bus_do),
+        self.o_color_data.eq(bus_do[0:4]),
+        self.o_color_we.eq(color_cs & bus_we),
         # The 6510 does not drive the bus when it writes its own port at $00/$01:
         # the RAM below stores what the VIC-II's half cycle left there.
         self.o_ram_main_data.eq(Mux(cpu_addr[1:16] == 0, vic_phi1_data, bus_do)),
-        self.o_ram_main_we.eq(ram_cs & bus_we),
-        u_ram_color_wp.en.eq(color_cs & bus_we)
+        self.o_ram_main_we.eq(ram_cs & bus_we)
     ]
 
     m.d.comb += [
         u_cart.i_cart_type.eq(self.i_cart_type),
+        u_cart.i_freeze.eq(self.i_freeze),
+        self.o_cart_active.eq(u_cart.o_active),
         u_cart.i_addr.eq(bus_addr),
         u_cart.i_data.eq(bus_do),
         u_cart.i_we.eq(bus_we),
@@ -233,6 +340,7 @@ class MyC64(Elaboratable):
         u_cart.i_mem_data.eq(self.i_cart_data),
         self.o_cart_data.eq(u_cart.o_mem_data),
         self.o_cart_we.eq(u_cart.o_mem_we),
+        self.o_cart_ram.eq(u_cart.o_mem_ram),
     ]
 
     m.d.comb += [
@@ -303,7 +411,7 @@ class MyC64(Elaboratable):
                 sid2_cs.eq(cpu_addr[5] == 1)
             ]
           with m.Elif((0xD800 <= cpu_addr) & (cpu_addr <= 0xDBFF)):  # COLOR-RAM
-            m.d.comb += [cpu_di.eq(u_ram_color_rp.data), color_cs.eq(1)]
+            m.d.comb += [cpu_di.eq(color_rdata), color_cs.eq(1)]
           with m.Elif((0xDC00 <= cpu_addr) & (cpu_addr <= 0xDCFF)):  # CIA1
             m.d.comb += [cpu_di.eq(u_cia1.o_data), cia1_cs.eq(1)]
           with m.Elif((0xDD00 <= cpu_addr) & (cpu_addr <= 0xDDFF)):  # CIA2
@@ -312,6 +420,8 @@ class MyC64(Elaboratable):
           # Handle cartridge IO1/IO2
           with m.If(cpu_addr[8:16] == 0xDE):
             m.d.comb += u_cart.i_io1.eq(1)
+            with m.If(u_cart.o_io1_drive):
+              m.d.comb += cpu_di.eq(u_cart.o_data)
           with m.If(cpu_addr[8:16] == 0xDF):
             m.d.comb += [u_cart.i_io2.eq(1), cpu_di.eq(u_cart.o_data)]
 
@@ -337,7 +447,7 @@ class MyC64(Elaboratable):
     m.d.comb += [
         u_cpu.i_data.eq(cpu_di),
         u_cpu.i_irq.eq(u_cia1.o_irq | u_vic.o_irq),
-        u_cpu.i_nmi.eq(u_cia2.o_irq),
+        u_cpu.i_nmi.eq(u_cia2.o_irq | u_cart.o_nmi),
         cpu_addr.eq(u_cpu.o_addr),
         cpu_we.eq(u_cpu.o_we),
         cpu_do.eq(u_cpu.o_data),
@@ -391,9 +501,9 @@ class MyC64(Elaboratable):
     ]
 
     with m.If((bus_addr[12:16] == 0b0001) | (bus_addr[12:16] == 0b1001)):
-      m.d.comb += u_vic.i_data.eq(Cat(self.i_rom_char_data, u_ram_color_rp.data))
+      m.d.comb += u_vic.i_data.eq(Cat(self.i_rom_char_data, color_rdata))
     with m.Else():
-      m.d.comb += u_vic.i_data.eq(Cat(self.i_ram_main_data, u_ram_color_rp.data))
+      m.d.comb += u_vic.i_data.eq(Cat(self.i_ram_main_data, color_rdata))
 
     with m.If(self.i_clk_1mhz_ph1_en):
       m.d.sync += vic_phi1_data.eq(u_vic.i_data[0:8])
@@ -455,6 +565,8 @@ class MyC64(Elaboratable):
 
 from amaranth.back import verilog
 from amaranth.hdl import EnableInserter
+from amaranth.hdl._ir import Fragment
+from savestate import add_scan_chain
 import sys
 import os
 
@@ -463,4 +575,8 @@ if __name__ == "__main__":
   myc64 = MyC64()
 
   with open("myc64.v", "w") as f:
-    f.write(verilog.convert(elaboratable=EnableInserter({'sync': myc64.i_ce})(myc64), name='myc64_top', ports=myc64.ports))
+    frag = Fragment.get(EnableInserter({'sync': myc64.i_ce})(myc64), None)
+    words, digest = add_scan_chain(frag, myc64.i_ss_shift, myc64.i_ss_si, myc64.o_ss_so, myc64.i_ss_capture,
+                                   myc64.o_ss_words, myc64.o_ss_hash, 'myc64_ss_map.json')
+    print('savestate chain: %d words, layout hash %08x' % (words, digest))
+    f.write(verilog.convert(elaboratable=frag, name='myc64_top', ports=myc64.ports))
